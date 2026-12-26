@@ -109,6 +109,7 @@ export const api = {
     maskEdits: MaskStroke[];
   }) => request<PhotoProcessingJob>(`/api/projects/${projectId}/photo-jobs`, jsonPost(values)),
   getPhotoJob: (jobId: string) => request<PhotoProcessingJob>(`/api/photo-jobs/${jobId}`),
+  refreshPhotoJob: (jobId: string) => request<PhotoProcessingJob>(`/api/photo-jobs/${jobId}/refresh`, jsonPost({})),
   retryPhotoJob: (jobId: string) => request<PhotoProcessingJob>(`/api/photo-jobs/${jobId}/retry`, jsonPost({})),
   decidePhotoJob: (jobId: string, status: "approved" | "rejected") =>
     request<PhotoProcessingJob>(`/api/photo-jobs/${jobId}/approval`, { ...jsonPost({ status }), method: "PATCH" }),
@@ -180,6 +181,7 @@ export const api = {
     request<VideoJob>(`/api/video/projects/${projectId}/jobs/image-to-video`, jsonPost(values)),
   listVideoJobs: (projectId: string) => request<VideoJob[]>(`/api/video/projects/${projectId}/jobs`),
   getVideoJob: (jobId: string) => request<VideoJob>(`/api/video/jobs/${jobId}`),
+  refreshVideoJob: (jobId: string) => request<VideoJob>(`/api/video/jobs/${jobId}/refresh`, jsonPost({})),
   getVideoJobLogs: (jobId: string) => request<VideoJobLog[]>(`/api/video/jobs/${jobId}/logs`),
   retryVideoJob: (jobId: string) => request<VideoJob>(`/api/video/jobs/${jobId}/retry`, jsonPost({})),
   regenerateVideoJob: (jobId: string) =>
@@ -210,9 +212,10 @@ export const api = {
   downloadProjectPackage: async (projectId: string, reviewIds?: string[]) => {
     const url = `/api/workflow/projects/${projectId}/package`;
     const response = await fetch(url, {
-      method: reviewIds ? "POST" : "GET",
+      method: "POST",
       credentials: "same-origin",
-      ...(reviewIds ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reviewIds }) } : {}),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(reviewIds ? { reviewIds } : {}),
     });
     if (!response.ok) {
       const body = await response.json().catch(() => null) as { error?: string } | null;

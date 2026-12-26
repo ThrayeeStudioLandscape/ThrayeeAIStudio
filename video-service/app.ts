@@ -43,12 +43,18 @@ const renderSubmissionSchema = z.object({
   }).strict(),
 }).strict().superRefine((job, context) => {
   for (const [index, clip] of job.input.clips.entries()) {
+    if (clip.storageKey === job.outputKey) {
+      context.addIssue({ code: "custom", path: ["input", "clips", index], message: "Output storage must not overlap input assets." });
+    }
     if (clip.endSeconds <= clip.startSeconds) {
       context.addIssue({ code: "custom", path: ["input", "clips", index], message: "Invalid trim range." });
     }
     if (job.input.settings.transition === "fade" && clip.endSeconds - clip.startSeconds < 1) {
       context.addIssue({ code: "custom", path: ["input", "clips", index], message: "Fade clips must be at least one second." });
     }
+  }
+  if (job.input.musicStorageKey === job.outputKey || job.input.logoStorageKey === job.outputKey) {
+    context.addIssue({ code: "custom", path: ["outputKey"], message: "Output storage must not overwrite an input asset." });
   }
 });
 const generationSubmissionSchema = z.object({
@@ -62,7 +68,11 @@ const generationSubmissionSchema = z.object({
     durationSeconds: z.number().int().min(3).max(5),
     preset: presetSchema,
   }).strict(),
-}).strict();
+}).strict().superRefine((job, context) => {
+  if (job.outputKey === job.input.sourceStorageKey) {
+    context.addIssue({ code: "custom", path: ["outputKey"], message: "Output storage must not overwrite the source image." });
+  }
+});
 const jobSubmissionSchema = z.discriminatedUnion("type", [renderSubmissionSchema, generationSubmissionSchema]);
 const allowedImageTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 const maxSourceImageBytes = 30 * 1024 * 1024;
@@ -119,6 +129,13 @@ export function createVideoServiceApp({
 }: VideoServiceOptions) {
   const app = express();
   const storageDirectory = path.resolve(storagePath);
+  if (typeof token !== "string" || token.trim() !== token || token.length < 32) {
+    throw new Error("Video worker token must contain at least 32 characters.");
+  }
+  const redactSecrets = (message: string) => [token, process.env.VIDEO_RUNPOD_API_KEY ?? ""]
+    .filter(Boolean)
+    .reduce((safe, secret) => safe.split(secret).join("[redacted]"), message)
+    .slice(0, 1000);
   if (!Number.isSafeInteger(retryLimit) || retryLimit < 1
     || !Number.isSafeInteger(maxConcurrentJobs) || maxConcurrentJobs < 1) {
     throw new Error("Video worker retry and concurrency limits must be positive whole numbers.");
@@ -282,7 +299,17 @@ export function createVideoServiceApp({
       log(id, "error", message);
       return;
     }
-    const attempt = job.attempt_count + 1;
+    const resumesRemoteGeneration = submission.type === "image-to-video" && Boolean(job.remote_job_id);
+    const attempt = job.attempt_count + (job.status === "queued" || !resumesRemoteGeneration ? 1 : 0);
+    if (attempt > retryLimit) {
+      const message = "Video job exhausted its configured attempt limit during worker recovery.";
+      const now = new Date().toISOString();
+      database.prepare(`
+        UPDATE video_worker_jobs SET status = 'failed', error_message = ?, completed_at = ?, updated_at = ? WHERE id = ?
+      `).run(message, now, now, id);
+      log(id, "error", message);
+      return;
+    }
     database.prepare(`
       UPDATE video_worker_jobs SET status = 'running', attempt_count = ?, error_message = NULL, updated_at = ? WHERE id = ?
     `).run(attempt, new Date().toISOString(), id);
@@ -303,7 +330,7 @@ export function createVideoServiceApp({
       `).run(now, now, id);
       log(id, "info", "MP4 output verified and ready for review.");
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Video processing failed unexpectedly.";
+      const message = redactSecrets(error instanceof Error ? error.message : "Video processing failed unexpectedly.");
       const latest = getJob(id);
       if (latest && latest.attempt_count < retryLimit) {
         await unlink(resolveKey(latest.output_key)).catch(() => undefined);
@@ -417,7 +444,7 @@ export function createVideoServiceApp({
       response.status(error.status).json({ error: error.message });
       return;
     }
-    console.error("Video worker request failed:", error);
+    console.error("Video worker request failed:", redactSecrets(error instanceof Error ? error.message : "Unknown error."));
     response.status(500).json({ error: "Video worker request could not be completed." });
   };
   app.use(errorHandler);

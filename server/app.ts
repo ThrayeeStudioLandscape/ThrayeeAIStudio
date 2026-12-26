@@ -371,11 +371,8 @@ export function createApp({
     next();
   });
   app.use("/api", (request, response, next) => {
-    if (["GET", "HEAD", "OPTIONS"].includes(request.method)) {
-      next();
-      return;
-    }
-    if (request.get("sec-fetch-site") === "cross-site") {
+    const fetchSite = request.get("sec-fetch-site");
+    if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
       response.status(403).json({ error: "Cross-site requests are not allowed." });
       return;
     }
@@ -387,7 +384,9 @@ export function createApp({
         return;
       }
       try {
-        if (new URL(origin).host !== host) {
+        const requestOrigin = new URL(`${request.protocol}://${host}`).origin;
+        const suppliedOrigin = new URL(origin);
+        if (suppliedOrigin.origin !== requestOrigin || suppliedOrigin.origin !== origin) {
           response.status(403).json({ error: "Request origin does not match this application." });
           return;
         }
@@ -826,7 +825,14 @@ export function createApp({
     response.status(201).json(mapPhotoJob(row));
   });
 
-  app.get("/api/photo-jobs/:jobId", requireAuth, async (request, response) => {
+  app.get("/api/photo-jobs/:jobId", requireAuth, (request, response) => {
+    const user = currentUser(response);
+    const row = photoJobForOwner(routeParam(request, "jobId"), user.id);
+    if (!row) throw new ApiError(404, "Photo processing job not found.");
+    response.json(mapPhotoJob(row));
+  });
+
+  app.post("/api/photo-jobs/:jobId/refresh", requireAuth, async (request, response) => {
     const user = currentUser(response);
     response.json(await refreshPhotoJob(routeParam(request, "jobId"), user.id));
   });

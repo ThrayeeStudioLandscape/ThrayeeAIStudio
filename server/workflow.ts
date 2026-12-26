@@ -199,6 +199,11 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
         database.prepare(`
           INSERT INTO review_comments (id, review_id, actor_user_id, body, created_at) VALUES (?, ?, ?, ?, ?)
         `).run(randomUUID(), review.id, user.id, parsed.data.comment, now);
+        logActivity(database, user.id, "asset-review.comment_added", "asset-review", String(review.id), {
+          projectId: String(review.projectId),
+          versionId: String(review.versionId),
+          decisionStatus: parsed.data.status,
+        });
       }
       if (review.assetType === "photo-processed") {
         database.prepare(`
@@ -303,15 +308,22 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
   });
 
   router.get("/projects/:projectId/package", (request, response) => {
-    exportPackage(request, response, undefined);
+    exportPackage(request, response, undefined, false);
   });
   router.post("/projects/:projectId/package", (request, response) => {
-    const parsed = z.object({ reviewIds: z.array(z.string().uuid()).min(1).max(500) }).strict().safeParse(request.body);
+    const parsed = z.object({
+      reviewIds: z.array(z.string().uuid()).min(1).max(500).optional(),
+    }).strict().safeParse(request.body);
     if (!parsed.success) throw new WorkflowError(400, "Select one or more review assets to export.");
-    exportPackage(request, response, parsed.data.reviewIds);
+    exportPackage(request, response, parsed.data.reviewIds, true);
   });
 
-  function exportPackage(request: Request, response: Response, selectedIds: string[] | undefined): void {
+  function exportPackage(
+    request: Request,
+    response: Response,
+    selectedIds: string[] | undefined,
+    recordExport: boolean,
+  ): void {
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
     const project = database.prepare(`
@@ -432,13 +444,15 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
       files,
     };
     archive.append(JSON.stringify(metadata, null, 2), { name: "export-metadata.json" });
-    response.once("finish", () => {
-      setProjectWorkflowStatus(database, project.id, "exported");
-      logActivity(database, user.id, "marketing-package.exported", "project", project.id, {
-        selectedAssetCount: selected.length,
-        reviewIds: selected.map((row) => String(row.id)),
+    if (recordExport) {
+      response.once("finish", () => {
+        setProjectWorkflowStatus(database, project.id, "exported");
+        logActivity(database, user.id, "marketing-package.exported", "project", project.id, {
+          selectedAssetCount: selected.length,
+          reviewIds: selected.map((row) => String(row.id)),
+        });
       });
-    });
+    }
     archive.finalize().catch((error: unknown) => {
       console.error("Marketing package finalization failed:", error);
       response.destroy(error instanceof Error ? error : new Error("Marketing package export failed."));

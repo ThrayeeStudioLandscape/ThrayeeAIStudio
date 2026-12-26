@@ -70,7 +70,7 @@ export class HttpRunpodProvider implements RunpodProvider {
     if (!status) throw new Error("RunPod returned an unrecognized job status.");
     return {
       status,
-      error: typeof body.error === "string" ? body.error.slice(0, 1000) : undefined,
+      error: typeof body.error === "string" ? this.redact(body.error).slice(0, 1000) : undefined,
       output: body.output,
     };
   }
@@ -92,11 +92,15 @@ export class HttpRunpodProvider implements RunpodProvider {
     }
     const payload = await response.json().catch(() => null) as { error?: unknown } | null;
     if (!response.ok) {
-      const message = typeof payload?.error === "string" ? payload.error.slice(0, 500) : "";
+      const message = typeof payload?.error === "string" ? this.redact(payload.error).slice(0, 500) : "";
       throw new Error(message || `RunPod returned HTTP ${response.status}.`);
     }
     if (!payload || typeof payload !== "object") throw new Error("RunPod returned an invalid response.");
     return payload;
+  }
+
+  private redact(message: string): string {
+    return this.apiKey ? message.split(this.apiKey).join("[redacted]") : message;
   }
 }
 

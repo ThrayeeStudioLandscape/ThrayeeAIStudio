@@ -22,10 +22,27 @@ after(() => {
 });
 
 test("authenticates worker access, persists jobs, validates MP4 output, and supports failure retry", async () => {
+  const invalidTokenDatabase = new Database(":memory:");
+  assert.throws(() => createVideoServiceApp({
+    database: invalidTokenDatabase,
+    storagePath: path.join(root, "invalid-token"),
+    token: "",
+  }), /token must contain at least 32 characters/i);
+  assert.throws(() => createVideoServiceApp({
+    database: invalidTokenDatabase,
+    storagePath: path.join(root, "blank-token"),
+    token: " ".repeat(32),
+  }), /token must contain at least 32 characters/i);
+  invalidTokenDatabase.close();
   assert.equal((await request(app).get("/health")).status, 401);
   const submission = renderSubmission("6db283fc-c625-42c7-a1ab-b1fe5230cc7a");
   await request(app).post("/v1/jobs").set("Authorization", `Bearer ${token}`).send(submission).expect(202);
-  const complete = await waitForStatus(submission.id, "completed");
+  await request(app).post("/v1/jobs").set("Authorization", `Bearer ${token}`).send(submission).expect(200);
+  await request(app).post("/v1/jobs").set("Authorization", `Bearer ${token}`)
+    .send({ ...submission, outputKey: "different-output.mp4" }).expect(409);
+  await request(app).post("/v1/jobs").set("Authorization", `Bearer ${token}`)
+    .send({ ...submission, outputKey: submission.input.clips[0].storageKey }).expect(400);
+  const complete = await waitForStatus(app, submission.id, "completed");
   assert.equal(complete.progress, 100);
   assert.equal(complete.resultKey, submission.outputKey);
   assert.equal(renderer.calls, 1);
@@ -35,11 +52,41 @@ test("authenticates worker access, persists jobs, validates MP4 output, and supp
   renderer.failNext = true;
   const failedSubmission = renderSubmission("ac842645-fd13-43b5-8a5a-d406d364cc23");
   await request(app).post("/v1/jobs").set("Authorization", `Bearer ${token}`).send(failedSubmission).expect(202);
-  const failed = await waitForStatus(failedSubmission.id, "failed");
+  const failed = await waitForStatus(app, failedSubmission.id, "failed");
   assert.match(failed.error ?? "", /simulated render failure/i);
   await request(app).post(`/v1/jobs/${failedSubmission.id}/retry`).set("Authorization", `Bearer ${token}`).expect(200);
-  const retried = await waitForStatus(failedSubmission.id, "completed");
+  const retried = await waitForStatus(app, failedSubmission.id, "completed");
   assert.equal(retried.attemptCount, 1);
+});
+
+test("does not exceed the retry limit when recovering an interrupted worker job", async () => {
+  const recoveryDatabase = new Database(path.join(root, "recovery.sqlite"));
+  const recoveryStorage = path.join(root, "recovery-storage");
+  createVideoServiceApp({ database: recoveryDatabase, storagePath: recoveryStorage, token });
+  const submission = renderSubmission("a9169406-e250-4408-8eec-a036a9fa55fd");
+  recoveryDatabase.prepare(`
+    INSERT INTO video_worker_jobs (
+      id, type, status, progress, attempt_count, request_json, output_key, created_at, updated_at
+    ) VALUES (?, 'render', 'running', 45, 1, ?, ?, ?, ?)
+  `).run(
+    submission.id,
+    JSON.stringify(submission),
+    submission.outputKey,
+    new Date().toISOString(),
+    new Date().toISOString(),
+  );
+  const recoveryRenderer = new FakeRenderer(recoveryStorage);
+  const recoveredApp = createVideoServiceApp({
+    database: recoveryDatabase,
+    storagePath: recoveryStorage,
+    token,
+    renderer: recoveryRenderer,
+    retryLimit: 1,
+  });
+  const failed = await waitForStatus(recoveredApp, submission.id, "failed");
+  assert.match(failed.error ?? "", /attempt limit during worker recovery/i);
+  assert.equal(recoveryRenderer.calls, 0);
+  recoveryDatabase.close();
 });
 
 test("builds safe FFmpeg arguments for photo slides, branding, transitions, and soundtrack", () => {
@@ -145,9 +192,13 @@ interface WorkerStatusResponse {
   resultKey?: string;
 }
 
-async function waitForStatus(id: string, expected: string): Promise<WorkerStatusResponse> {
+async function waitForStatus(
+  service: ReturnType<typeof createVideoServiceApp>,
+  id: string,
+  expected: string,
+): Promise<WorkerStatusResponse> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    const response = await request(app).get(`/v1/jobs/${id}`).set("Authorization", `Bearer ${token}`);
+    const response = await request(service).get(`/v1/jobs/${id}`).set("Authorization", `Bearer ${token}`);
     const body = response.body as WorkerStatusResponse;
     if (body.status === expected) return body;
     await new Promise((resolve) => setTimeout(resolve, 10));

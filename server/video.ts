@@ -646,7 +646,11 @@ export function createVideoRouter({
       .all(projectId, user.id) as Array<Record<string, unknown>>;
     response.json(rows.map(mapJob));
   });
-  router.get("/jobs/:jobId", async (request, response) => {
+  router.get("/jobs/:jobId", (request, response) => {
+    const user = currentUser(response);
+    response.json(mapJob(getJobForOwner(routeParam(request, "jobId"), user.id)));
+  });
+  router.post("/jobs/:jobId/refresh", async (request, response) => {
     const user = currentUser(response);
     response.json(await refreshJob(routeParam(request, "jobId"), user.id));
   });

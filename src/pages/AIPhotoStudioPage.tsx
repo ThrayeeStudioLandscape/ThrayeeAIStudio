@@ -110,7 +110,7 @@ export default function AIPhotoStudioPage() {
     if (!activeJobIdsKey) return undefined;
     const timer = window.setInterval(() => {
       for (const jobId of activeJobIdsKey.split(",")) {
-        void api.getPhotoJob(jobId).then((updated) => {
+        void api.refreshPhotoJob(jobId).then((updated) => {
           setJobs((current) => current.map((job) => job.id === updated.id ? updated : job));
           if (updated.stage === "analysis" && updated.status === "completed") setSelectedAnalysisId(updated.id);
         }).catch((reason: unknown) => {

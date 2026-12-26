@@ -79,7 +79,8 @@ test("runs analysis, reviewed-mask cleaning, asset delivery, and human approval"
   });
   assert.equal(analysisSubmission.status, 201);
   assert.equal(analysisSubmission.body.status, "queued");
-  const analysis = await client.get(`/api/photo-jobs/${analysisSubmission.body.id}`);
+  assert.equal((await client.get(`/api/photo-jobs/${analysisSubmission.body.id}`)).body.status, "queued");
+  const analysis = await client.post(`/api/photo-jobs/${analysisSubmission.body.id}/refresh`).send({});
   assert.equal(analysis.body.status, "completed");
   assert.equal(analysis.body.modelName, "test-photo-adapter");
   assert.equal((await client.get(analysis.body.maskUrl)).headers["content-type"], "image/png");
@@ -97,7 +98,8 @@ test("runs analysis, reviewed-mask cleaning, asset delivery, and human approval"
   assert.equal(cleaningRequest?.maskBase64, png.toString("base64"));
   assert.deepEqual(cleaningRequest?.maskEdits, maskEdits);
 
-  const cleaning = await client.get(`/api/photo-jobs/${cleaningSubmission.body.id}`);
+  assert.equal((await client.get(`/api/photo-jobs/${cleaningSubmission.body.id}`)).body.status, "queued");
+  const cleaning = await client.post(`/api/photo-jobs/${cleaningSubmission.body.id}/refresh`).send({});
   assert.equal(cleaning.body.status, "completed");
   assert.equal(cleaning.body.approvalStatus, "pending");
   const processed = await client.get(cleaning.body.resultUrl);
@@ -118,7 +120,8 @@ test("runs analysis, reviewed-mask cleaning, asset delivery, and human approval"
   assert.equal((await client.get(`/api/workflow/reviews/${firstReview.id}/history`)).body[0].status, "approved");
 
   const regenerated = await client.post(`/api/photo-jobs/${cleaning.body.id}/regenerate`).send({}).expect(202);
-  const regeneratedJob = await client.get(`/api/photo-jobs/${regenerated.body.id}`).expect(200);
+  assert.equal((await client.get(`/api/photo-jobs/${regenerated.body.id}`)).body.status, "queued");
+  const regeneratedJob = await client.post(`/api/photo-jobs/${regenerated.body.id}/refresh`).send({}).expect(200);
   assert.equal(regeneratedJob.body.status, "completed");
   const reviewQueue = await client.get("/api/workflow/approvals").expect(200);
   const versions = reviewQueue.body.items.filter((item: { familyId: string }) =>
@@ -148,7 +151,7 @@ test("runs analysis, reviewed-mask cleaning, asset delivery, and human approval"
 });
 
 async function getZip(url: string): Promise<Buffer> {
-  const response = await client.get(url).buffer(true).parse((stream, callback) => {
+  const response = await client.post(url).send({}).buffer(true).parse((stream, callback) => {
     const chunks: Buffer[] = [];
     stream.on("data", (chunk: Buffer | Uint8Array) => chunks.push(Buffer.from(chunk)));
     stream.on("end", () => callback(null, Buffer.concat(chunks)));

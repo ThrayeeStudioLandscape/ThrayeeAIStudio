@@ -88,6 +88,12 @@ test("migrates schema versions and protects unauthenticated project routes", asy
   assert.equal(repeatedSetup.status, 409);
   const csrf = await client.post("/api/projects").set("Origin", "https://not-thrayee.example").send({ name: "Cross-site" });
   assert.equal(csrf.status, 403);
+  assert.equal((await client.get("/api/projects").set("Origin", "https://not-thrayee.example")).status, 403);
+  assert.equal((await client.get("/api/projects")
+    .set("Origin", "https://127.0.0.1")).status, 403);
+  assert.equal((await client.get("/api/projects")
+    .set("Origin", "http://127.0.0.1")
+    .set("Sec-Fetch-Site", "same-site")).status, 403);
   const forwardedHostSpoof = await client.post("/api/projects")
     .set("Origin", "https://not-thrayee.example")
     .set("X-Forwarded-Host", "not-thrayee.example")

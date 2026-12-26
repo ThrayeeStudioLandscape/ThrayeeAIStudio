@@ -154,7 +154,7 @@ export default function VideoStudioPage() {
     if (!activeJobIds) return undefined;
     const timer = window.setInterval(() => {
       for (const id of activeJobIds.split(",")) {
-        void api.getVideoJob(id).then((updated) => {
+        void api.refreshVideoJob(id).then((updated) => {
           setJobs((current) => current.map((job) => job.id === updated.id ? updated : job));
         }).catch((reason: unknown) => {
           setError(reason instanceof Error ? reason.message : "Unable to refresh video job progress.");

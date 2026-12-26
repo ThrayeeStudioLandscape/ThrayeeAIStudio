@@ -671,7 +671,7 @@ export function createCreativeRouter({
     const user = currentUser(response);
     const rows = database.prepare(`${campaignSelect}
       WHERE c.owner_id = ? ORDER BY c.updated_at DESC LIMIT 100`).all(user.id) as Array<Record<string, unknown>>;
-    response.json(rows.map((row) => mapCampaign(withRevision(row, user.id))));
+    response.json(rows.map(mapCampaign));
   });
 
   router.get("/campaigns/:campaignId", (request, response) => {
@@ -679,7 +679,7 @@ export function createCreativeRouter({
     const row = database.prepare(`${campaignSelect}
       WHERE c.id = ? AND c.owner_id = ?`).get(routeParam(request, "campaignId"), user.id) as Record<string, unknown> | undefined;
     if (!row) throw new CreativeApiError(404, "Campaign not found.");
-    response.json(mapCampaign(withRevision(row, user.id)));
+    response.json(mapCampaign(row));
   });
 
   router.post("/campaigns", (request, response) => {

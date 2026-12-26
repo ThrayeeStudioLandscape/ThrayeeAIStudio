@@ -2,7 +2,7 @@ import express, { type ErrorRequestHandler } from "express";
 import Database from "better-sqlite3";
 import { fileTypeFromBuffer } from "file-type";
 import { imageSize } from "image-size";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { constants, mkdirSync } from "node:fs";
 import { access, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -33,13 +33,14 @@ const pipelineInstructions = [
   "Use natural exposure, colour and detail; avoid artificial greenery, oversaturation and HDR effects.",
 ].join(" ");
 
+const base64Pattern = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const gpuJobInput = z.object({
   id: z.string().uuid(),
   stage: z.enum(["analysis", "cleaning"]),
   fileName: z.string().min(1).max(255),
   mimeType: z.string().max(100),
   originalBase64: z.string().min(1).max(70_000_000),
-  maskBase64: z.string().max(70_000_000).optional(),
+  maskBase64: z.string().min(1).max(70_000_000).optional(),
   settings: z.record(z.string(), z.unknown()),
   maskEdits: z.array(z.unknown()).max(100),
 }).superRefine((value, context) => {
@@ -69,6 +70,7 @@ interface GpuJobRow {
   file_name: string;
   settings_json: string;
   mask_edits_json: string;
+  request_hash: string | null;
   error_message: string | null;
   model_name: string | null;
   model_version: string | null;
@@ -96,6 +98,15 @@ function secureEqual(left: string, right: string): boolean {
   return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
 }
 
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
 export function createGpuServiceApp({
   database,
   storagePath,
@@ -106,6 +117,13 @@ export function createGpuServiceApp({
 }: GpuServiceOptions) {
   const app = express();
   const storageDirectory = path.resolve(storagePath);
+  if (typeof token !== "string" || token.trim() !== token || token.length < 32) {
+    throw new Error("GPU service token must contain at least 32 characters.");
+  }
+  const redactSecrets = (message: string) => [token, process.env.RUNPOD_API_KEY ?? ""]
+    .filter(Boolean)
+    .reduce((safe, secret) => safe.split(secret).join("[redacted]"), message)
+    .slice(0, 1000);
   if (!Number.isSafeInteger(maxConcurrentJobs) || maxConcurrentJobs < 1
     || !Number.isSafeInteger(retryLimit) || retryLimit < 1) {
     throw new Error("GPU concurrency and retry limits must be positive whole numbers.");
@@ -125,6 +143,7 @@ export function createGpuServiceApp({
       file_name TEXT NOT NULL,
       settings_json TEXT NOT NULL,
       mask_edits_json TEXT NOT NULL,
+      request_hash TEXT,
       error_message TEXT,
       model_name TEXT,
       model_version TEXT,
@@ -148,6 +167,10 @@ export function createGpuServiceApp({
     );
     CREATE INDEX IF NOT EXISTS gpu_job_logs_job_idx ON gpu_job_logs(job_id, created_at);
   `);
+  const jobColumns = database.pragma("table_info(gpu_jobs)") as Array<{ name: string }>;
+  if (!jobColumns.some((column) => column.name === "request_hash")) {
+    database.exec("ALTER TABLE gpu_jobs ADD COLUMN request_hash TEXT");
+  }
   database.pragma("foreign_keys = ON");
 
   app.disable("x-powered-by");
@@ -161,7 +184,21 @@ export function createGpuServiceApp({
     }
     next();
   });
-  app.use(express.json({ limit: "80mb" }));
+  app.use(express.json({ limit: "150mb" }));
+
+  const requestFingerprint = (
+    input: Pick<z.infer<typeof gpuJobInput>, "stage" | "fileName" | "mimeType" | "settings" | "maskEdits">,
+    original: Buffer,
+    mask?: Buffer,
+  ) => createHash("sha256").update(canonicalJson({
+    stage: input.stage,
+    fileName: path.basename(input.fileName.replace(/\\/g, "/")),
+    mimeType: input.mimeType,
+    settings: input.settings,
+    maskEdits: input.maskEdits,
+    originalSha256: createHash("sha256").update(original).digest("hex"),
+    maskSha256: mask ? createHash("sha256").update(mask).digest("hex") : null,
+  })).digest("hex");
 
   const getJob = (id: string) => database.prepare("SELECT * FROM gpu_jobs WHERE id = ?")
     .get(id) as GpuJobRow | undefined;
@@ -202,6 +239,21 @@ export function createGpuServiceApp({
 
   const queue: string[] = [];
   const active = new Set<string>();
+  const submissionLocks = new Map<string, Promise<void>>();
+  const lockSubmission = async (id: string) => {
+    const previous = submissionLocks.get(id) ?? Promise.resolve();
+    let release = () => {};
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const queued = previous.then(() => current);
+    submissionLocks.set(id, queued);
+    await previous;
+    return () => {
+      release();
+      if (submissionLocks.get(id) === queued) submissionLocks.delete(id);
+    };
+  };
   const enqueue = (id: string) => {
     if (queue.includes(id) || active.has(id)) return;
     queue.push(id);
@@ -301,9 +353,21 @@ export function createGpuServiceApp({
       log(id, "error", message);
       return;
     }
+    if (!job.remote_job_id && job.attempt_count >= retryLimit) {
+      const message = "GPU job exhausted its configured attempt limit during worker recovery.";
+      database.prepare(`
+        UPDATE gpu_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
+      `).run(message, new Date().toISOString(), id);
+      log(id, "error", message);
+      return;
+    }
     try {
       let remoteJobId = job.remote_job_id;
       if (!remoteJobId) {
+        database.prepare(`
+          UPDATE gpu_jobs SET status = 'running', attempt_count = attempt_count + 1,
+            error_message = NULL, updated_at = ? WHERE id = ?
+        `).run(new Date().toISOString(), id);
         const originalBase64 = (await readFile(getPath(job.input_key))).toString("base64");
         const maskBase64 = job.mask_input_key ? (await readFile(getPath(job.mask_input_key))).toString("base64") : undefined;
         const input: GpuPipelineInput = {
@@ -320,8 +384,7 @@ export function createGpuServiceApp({
         };
         remoteJobId = await provider.submit(input);
         database.prepare(`
-          UPDATE gpu_jobs SET remote_job_id = ?, status = 'running', attempt_count = attempt_count + 1,
-            error_message = NULL, updated_at = ? WHERE id = ?
+          UPDATE gpu_jobs SET remote_job_id = ?, status = 'running', updated_at = ? WHERE id = ?
         `).run(remoteJobId, new Date().toISOString(), id);
         log(id, "info", "Submitted to the configured on-demand RunPod endpoint.");
       }
@@ -341,7 +404,7 @@ export function createGpuServiceApp({
       }
       throw new GpuServiceError(504, "GPU processing exceeded the 30-minute service timeout.");
     } catch (error) {
-      const message = error instanceof Error ? error.message : "GPU processing failed unexpectedly.";
+      const message = redactSecrets(error instanceof Error ? error.message : "GPU processing failed unexpectedly.");
       const current = getJob(id);
       if (current && current.attempt_count < retryLimit) {
         scheduleRetry(id, current.attempt_count, message);
@@ -383,12 +446,40 @@ export function createGpuServiceApp({
   app.post("/v1/jobs", async (request, response) => {
     const parsed = gpuJobInput.safeParse(request.body);
     if (!parsed.success) throw new GpuServiceError(400, "Provide valid photo job input.");
+    if (!base64Pattern.test(parsed.data.originalBase64)
+      || (parsed.data.maskBase64 !== undefined && !base64Pattern.test(parsed.data.maskBase64))) {
+      throw new GpuServiceError(400, "Photo job image data must use valid base64 encoding.");
+    }
+    const original = Buffer.from(parsed.data.originalBase64, "base64");
+    const mask = parsed.data.maskBase64 ? Buffer.from(parsed.data.maskBase64, "base64") : undefined;
+    const fingerprint = requestFingerprint(parsed.data, original, mask);
+    const releaseSubmissionLock = await lockSubmission(parsed.data.id);
+    try {
     const existing = getJob(parsed.data.id);
     if (existing) {
+      let existingFingerprint = existing.request_hash;
+      if (!existingFingerprint) {
+        try {
+          const storedOriginal = await readFile(getPath(existing.input_key));
+          const storedMask = existing.mask_input_key ? await readFile(getPath(existing.mask_input_key)) : undefined;
+          existingFingerprint = requestFingerprint({
+            stage: existing.stage,
+            fileName: existing.file_name,
+            mimeType: existing.source_mime_type,
+            settings: JSON.parse(existing.settings_json) as Record<string, unknown>,
+            maskEdits: JSON.parse(existing.mask_edits_json) as unknown[],
+          }, storedOriginal, storedMask);
+          database.prepare("UPDATE gpu_jobs SET request_hash = ? WHERE id = ?").run(existingFingerprint, existing.id);
+        } catch {
+          throw new GpuServiceError(409, "That GPU job ID cannot be safely matched to the existing job.");
+        }
+      }
+      if (!secureEqual(existingFingerprint, fingerprint)) {
+        throw new GpuServiceError(409, "That GPU job ID is already in use for different photo input.");
+      }
       response.status(200).json({ id: existing.id, status: existing.status });
       return;
     }
-    const original = Buffer.from(parsed.data.originalBase64, "base64");
     const detected = await fileTypeFromBuffer(original);
     if (original.length > maxImageBytes || !detected || !allowedTypes.has(detected.mime)
       || detected.mime !== parsed.data.mimeType) {
@@ -399,9 +490,7 @@ export function createGpuServiceApp({
       || sourceDimensions.width * sourceDimensions.height > maxImagePixels) {
       throw new GpuServiceError(413, "The original image exceeds supported dimensions.");
     }
-    let mask: Buffer | undefined;
-    if (parsed.data.maskBase64) {
-      mask = Buffer.from(parsed.data.maskBase64, "base64");
+    if (mask) {
       const maskType = await fileTypeFromBuffer(mask);
       const dimensions = imageSize(mask);
       if (mask.length > maxImageBytes || maskType?.mime !== "image/png" || dimensions.width !== sourceDimensions.width
@@ -412,27 +501,36 @@ export function createGpuServiceApp({
     const inputKey = storageKey(parsed.data.id, "source", detected.mime.split("/")[1]);
     const maskInputKey = mask ? storageKey(parsed.data.id, "input_mask", "png") : null;
     const now = new Date().toISOString();
+    let inputSaved = false;
+    let maskSaved = false;
     try {
       await saveBuffer(inputKey, original);
-      if (mask && maskInputKey) await saveBuffer(maskInputKey, mask);
+      inputSaved = true;
+      if (mask && maskInputKey) {
+        await saveBuffer(maskInputKey, mask);
+        maskSaved = true;
+      }
       database.prepare(`
         INSERT INTO gpu_jobs (
           id, stage, status, input_key, mask_input_key, source_mime_type, file_name,
-          settings_json, mask_edits_json, created_at, updated_at
-        ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
+          settings_json, mask_edits_json, request_hash, created_at, updated_at
+        ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         parsed.data.id, parsed.data.stage, inputKey, maskInputKey, parsed.data.mimeType,
-        path.basename(parsed.data.fileName), JSON.stringify(parsed.data.settings),
-        JSON.stringify(parsed.data.maskEdits), now, now,
+        path.basename(parsed.data.fileName.replace(/\\/g, "/")), JSON.stringify(parsed.data.settings),
+        JSON.stringify(parsed.data.maskEdits), fingerprint, now, now,
       );
       log(parsed.data.id, "info", `${parsed.data.stage === "analysis" ? "Analysis" : "Cleaning"} job accepted.`);
       enqueue(parsed.data.id);
     } catch (error) {
-      await unlink(getPath(inputKey)).catch(() => undefined);
-      if (maskInputKey) await unlink(getPath(maskInputKey)).catch(() => undefined);
+      if (inputSaved) await unlink(getPath(inputKey)).catch(() => undefined);
+      if (maskSaved && maskInputKey) await unlink(getPath(maskInputKey)).catch(() => undefined);
       throw error;
     }
     response.status(202).json({ id: parsed.data.id, status: "queued" });
+    } finally {
+      releaseSubmissionLock();
+    }
   });
 
   app.get("/v1/jobs/:jobId", (request, response) => {
@@ -495,7 +593,7 @@ export function createGpuServiceApp({
       response.status(error.status).json({ error: error.message });
       return;
     }
-    console.error("GPU service request failed:", error);
+    console.error("GPU service request failed:", redactSecrets(error instanceof Error ? error.message : "Unknown error."));
     response.status(500).json({ error: "GPU service request could not be completed." });
   };
   app.use(errorHandler);

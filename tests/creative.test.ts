@@ -247,6 +247,15 @@ test("manages exact brand defaults, verified logo, approved images, templates, c
   assert.equal(campaign.body.imageRefs[0].sourceType, "approved");
   assert.equal(campaign.body.youtubeHashtags, "#GardenDesign #OutdoorLiving");
 
+  database.prepare("UPDATE marketing_campaigns SET current_revision_id = NULL WHERE id = ?").run(campaign.body.id);
+  const revisionsBeforeRead = (database.prepare("SELECT COUNT(*) AS count FROM campaign_revisions")
+    .get() as { count: number }).count;
+  assert.equal((await client.get("/api/creative/campaigns")).body
+    .find((item: { id: string }) => item.id === campaign.body.id).currentRevisionId, null);
+  assert.equal((await client.get(`/api/creative/campaigns/${campaign.body.id}`)).body.currentRevisionId, null);
+  assert.equal((database.prepare("SELECT COUNT(*) AS count FROM campaign_revisions")
+    .get() as { count: number }).count, revisionsBeforeRead);
+
   const updatedCopy = await client.patch(`/api/creative/campaigns/${campaign.body.id}`).send({
     ...campaignInput,
     projectDescription: "A measured courtyard planting scheme.",

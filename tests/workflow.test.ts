@@ -160,7 +160,7 @@ test("binds reviews to exact creative versions and exports only current approved
     resultKey: videoSubmission.outputKey,
   });
   writeFileSync(path.join(storagePath, videoSubmission.outputKey), mp4);
-  await client.get(`/api/video/jobs/${videoJob.body.id}`).expect(200);
+  await client.post(`/api/video/jobs/${videoJob.body.id}/refresh`).send({}).expect(200);
   const videoReview = (await client.get("/api/workflow/approvals")).body.items.find(
     (item: { versionId: string }) => item.versionId === videoJob.body.id,
   );
@@ -179,6 +179,20 @@ test("binds reviews to exact creative versions and exports only current approved
   const approvals = await client.get("/api/workflow/approvals").expect(200);
   assert.equal(approvals.body.items.some((item: { id: string }) => item.id === firstExport.reviewId), true);
   assert.equal(approvals.body.items.find((item: { versionId: string }) => item.versionId === mediaId)?.status, "pending");
+
+  const projectStatusBeforeGet = (database.prepare("SELECT workflow_status AS status FROM projects WHERE id = ?")
+    .get(projectId) as { status: string }).status;
+  const packageExportsBeforeGet = (database.prepare(`
+    SELECT COUNT(*) AS count FROM activity_logs
+    WHERE event_type = 'marketing-package.exported' AND target_id = ?
+  `).get(projectId) as { count: number }).count;
+  await getZip(client, `/api/workflow/projects/${projectId}/package`, undefined, "GET");
+  assert.equal((database.prepare("SELECT workflow_status AS status FROM projects WHERE id = ?")
+    .get(projectId) as { status: string }).status, projectStatusBeforeGet);
+  assert.equal((database.prepare(`
+    SELECT COUNT(*) AS count FROM activity_logs
+    WHERE event_type = 'marketing-package.exported' AND target_id = ?
+  `).get(projectId) as { count: number }).count, packageExportsBeforeGet);
 
   const firstPackage = await getZip(client, `/api/workflow/projects/${projectId}/package`);
   const firstFiles = readZip(firstPackage);
@@ -201,6 +215,8 @@ test("binds reviews to exact creative versions and exports only current approved
   assert.equal(secondExport.versionNumber, 2);
   await client.patch(`/api/workflow/reviews/${secondExport.reviewId}`)
     .send({ status: "rejected", comment: "Headline needs another edit." }).expect(200);
+  assert.equal((database.prepare("SELECT workflow_status AS status FROM projects WHERE id = ?")
+    .get(projectId) as { status: string }).status, "changes-requested");
   assert.equal((await client.get(`/api/workflow/projects/${projectId}/package`)).status, 409);
 
   const thirdCampaign = await client.patch(`/api/creative/campaigns/${campaign.body.id}`)
@@ -216,6 +232,8 @@ test("binds reviews to exact creative versions and exports only current approved
   assert.equal(changesRequested.body.status, "changes_requested");
   await client.patch(`/api/workflow/reviews/${thirdExport.reviewId}`)
     .send({ status: "approved" }).expect(200);
+  assert.equal((database.prepare("SELECT workflow_status AS status FROM projects WHERE id = ?")
+    .get(projectId) as { status: string }).status, "ready-for-review");
 
   const history = await client.get(`/api/workflow/reviews/${thirdExport.reviewId}/history`).expect(200);
   assert.deepEqual(history.body.map((item: { versionNumber: number }) => item.versionNumber), [3, 2, 1]);
@@ -237,6 +255,7 @@ test("binds reviews to exact creative versions and exports only current approved
     .send({ status: "approved" }).expect(200);
   await client.patch(`/api/workflow/reviews/${videoReview.id}`)
     .send({ status: "approved" }).expect(200);
+  const processedReviewIds: string[] = [];
   for (const [assetId, filename] of [
     [mediaId, "courtyard-cleaned.png"],
     [secondMediaId, "courtyard-detail-cleaned.png"],
@@ -259,16 +278,38 @@ test("binds reviews to exact creative versions and exports only current approved
     const processedReview = (await client.get("/api/workflow/approvals")).body.items.find(
       (item: { versionId: string }) => item.versionId === versionId,
     );
+    processedReviewIds.push(processedReview.id as string);
     await client.patch(`/api/workflow/reviews/${processedReview.id}`)
       .send({ status: "approved" }).expect(200);
   }
 
-  const selectedFiles = readZip(await getZip(client, `/api/workflow/projects/${projectId}/package`, [thirdExport.reviewId]));
+  assert.equal((database.prepare("SELECT workflow_status AS status FROM projects WHERE id = ?")
+    .get(projectId) as { status: string }).status, "approved");
+  const selectedFiles = readZip(await getZip(client, `/api/workflow/projects/${projectId}/package`, [
+    thirdExport.reviewId,
+    originalReview.id,
+    processedReviewIds[0],
+    videoReview.id,
+  ]));
   assert.equal(selectedFiles.has("approved/creatives/courtyard-launch.png"), true);
+  assert.equal(selectedFiles.has(`approved/videos/thrayee-render-${videoJob.body.id}.mp4`), true);
+  assert.equal([...selectedFiles.keys()].filter((name) => name.startsWith("approved/before-after/")).length, 2);
   const metadata = JSON.parse(selectedFiles.get("export-metadata.json")?.toString("utf8") ?? "{}") as {
     files: Array<{ reviewId: string; versionNumber: number }>;
   };
-  assert.deepEqual(metadata.files.map((file) => [file.reviewId, file.versionNumber]), [[thirdExport.reviewId, 3]]);
+  assert.deepEqual(
+    metadata.files.filter((file) => file.reviewId).map((file) => file.reviewId).sort(),
+    [originalReview.id, processedReviewIds[0], thirdExport.reviewId, videoReview.id].sort(),
+  );
+  const processedOnlyFiles = readZip(await getZip(client, `/api/workflow/projects/${projectId}/package`, [
+    processedReviewIds[0],
+    videoReview.id,
+  ]));
+  assert.equal([...processedOnlyFiles.keys()].some((name) => name.startsWith("approved/before-after/")), false);
+  const originalOnlyFiles = readZip(await getZip(client, `/api/workflow/projects/${projectId}/package`, [
+    originalReview.id,
+  ]));
+  assert.equal([...originalOnlyFiles.keys()].some((name) => name.startsWith("approved/before-after/")), false);
   assert.equal((await client.get(`/api/workflow/reviews/${secondExport.reviewId}/download`)).status, 409);
 
   const completePackage = readZip(await getZip(client, `/api/workflow/projects/${projectId}/package`));
@@ -291,6 +332,16 @@ test("binds reviews to exact creative versions and exports only current approved
   assert.ok(activity.body.some((entry: { eventType: string; targetId: string }) =>
     entry.eventType === "asset.exported" && entry.targetId === firstExport.reviewId,
   ));
+  assert.ok(activity.body.some((entry: { eventType: string; targetId: string }) =>
+    entry.eventType === "asset-review.approved" && entry.targetId === thirdExport.reviewId,
+  ));
+  assert.ok(activity.body.some((entry: { eventType: string; targetId: string }) =>
+    entry.eventType === "asset-review.rejected" && entry.targetId === secondExport.reviewId,
+  ));
+  assert.equal((database.prepare(`
+    SELECT COUNT(*) AS count FROM activity_logs
+    WHERE event_type = 'asset-review.comment_added' AND target_id = ?
+  `).get(thirdExport.reviewId) as { count: number }).count, 1);
   const storedOriginal = await client.get(`/api/media/${mediaId}/original`).expect(200);
   assert.deepEqual(storedOriginal.body, png);
   assert.equal(
@@ -310,10 +361,15 @@ async function uploadCreative(clientAgent: typeof client, campaignId: string) {
   return response.body as { id: string; reviewId: string; versionNumber: number; previewUrl: string; downloadUrl: string };
 }
 
-async function getZip(clientAgent: typeof client, url: string, reviewIds?: string[]): Promise<Buffer> {
-  const requestBuilder = reviewIds
-    ? clientAgent.post(url).send({ reviewIds })
-    : clientAgent.get(url);
+async function getZip(
+  clientAgent: typeof client,
+  url: string,
+  reviewIds?: string[],
+  method: "GET" | "POST" = "POST",
+): Promise<Buffer> {
+  const requestBuilder = method === "GET"
+    ? clientAgent.get(url)
+    : clientAgent.post(url).send(reviewIds ? { reviewIds } : {});
   const response = await requestBuilder.buffer(true).parse((stream, callback) => {
     const chunks: Buffer[] = [];
     stream.on("data", (chunk: Buffer | Uint8Array) => chunks.push(Buffer.from(chunk)));

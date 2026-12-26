@@ -154,7 +154,8 @@ test("validates project-scoped timelines, submits render jobs, polls results, an
     resultKey: submission.outputKey,
   });
   writeFileSync(path.join(storagePath, submission.outputKey), mp4);
-  const ready = await client.get(`/api/video/jobs/${created.body.id}`).expect(200);
+  assert.equal((await client.get(`/api/video/jobs/${created.body.id}`)).body.status, "queued");
+  const ready = await client.post(`/api/video/jobs/${created.body.id}/refresh`).send({}).expect(200);
   assert.equal(ready.body.status, "completed");
   const downloaded = await client.get(ready.body.resultUrl).expect(200);
   assert.deepEqual(downloaded.body, mp4);
@@ -177,7 +178,8 @@ test("validates project-scoped timelines, submits render jobs, polls results, an
     attemptCount: 1,
     error: "Worker failure.",
   });
-  assert.equal((await client.get(`/api/video/jobs/${failedJob.body.id}`)).body.status, "failed");
+  assert.equal((await client.get(`/api/video/jobs/${failedJob.body.id}`)).body.status, "queued");
+  assert.equal((await client.post(`/api/video/jobs/${failedJob.body.id}/refresh`).send({})).body.status, "failed");
   const failedQueue = await client.get("/api/workflow/approvals");
   assert.equal(failedQueue.body.failures.some((failure: { id: string }) => failure.id === failedJob.body.id), true);
   const retried = await client.post(`/api/video/jobs/${failedJob.body.id}/retry`).send({});

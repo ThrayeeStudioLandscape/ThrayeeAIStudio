@@ -82,7 +82,7 @@ export class RunpodWanProvider implements WanVideoProvider {
     if (!status) throw new Error("RunPod returned an unrecognized video-generation status.");
     return {
       status,
-      error: typeof body.error === "string" ? body.error.slice(0, 1000) : undefined,
+      error: typeof body.error === "string" ? this.redact(body.error).slice(0, 1000) : undefined,
       output: body.output,
     };
   }
@@ -111,11 +111,15 @@ export class RunpodWanProvider implements WanVideoProvider {
     }
     if (!response.ok) {
       const body = payload && typeof payload === "object" ? payload as { error?: unknown } : null;
-      const message = typeof body?.error === "string" ? body.error.slice(0, 500) : "";
+      const message = typeof body?.error === "string" ? this.redact(body.error).slice(0, 500) : "";
       throw new Error(message || `RunPod returned HTTP ${response.status}.`);
     }
     if (!payload || typeof payload !== "object") throw new Error("RunPod returned an invalid video response.");
     return payload;
+  }
+
+  private redact(message: string): string {
+    return this.apiKey ? message.split(this.apiKey).join("[redacted]") : message;
   }
 }
 
