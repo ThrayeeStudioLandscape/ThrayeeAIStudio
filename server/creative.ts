@@ -4,7 +4,7 @@ import { rateLimit } from "express-rate-limit";
 import multer from "multer";
 import { fileTypeFromBuffer } from "file-type";
 import { imageSize } from "image-size";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -19,9 +19,12 @@ import type {
   CreativePlatform,
   CreativeTemplate,
   CreativeTextKind,
+  CreativeExportResult,
   MarketingCampaign,
 } from "./types.js";
 import type { StorageAdapter } from "./storage.js";
+import { createAssetReview, setProjectWorkflowStatus } from "./review-store.js";
+import { logActivity } from "./activity.js";
 
 const formats: CreativeFormat[] = [
   "instagram-portrait",
@@ -49,6 +52,7 @@ const imageExtensions = new Map([
   ["image/webp", "webp"],
 ]);
 const maxLogoBytes = 5 * 1024 * 1024;
+const maxCreativeExportBytes = 40 * 1024 * 1024;
 const defaultLayout: CreativeLayout = {
   headlineX: 0.08,
   headlineY: 0.78,
@@ -260,6 +264,10 @@ export function createCreativeRouter({
     storage: multer.memoryStorage(),
     limits: { files: 1, fileSize: maxLogoBytes },
   });
+  const uploadCreative = multer({
+    storage: multer.memoryStorage(),
+    limits: { files: 1, fields: 1, fieldSize: 64, fileSize: maxCreativeExportBytes },
+  });
   const generationLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 20,
@@ -342,8 +350,10 @@ export function createCreativeRouter({
       c.seo_description AS seoDescription,
       c.youtube_title AS youtubeTitle, c.youtube_description AS youtubeDescription,
       c.status, c.image_refs_json AS imageRefsJson, c.layout_json AS layoutJson,
+      c.current_revision_id AS currentRevisionId, cr.revision_number AS revisionNumber,
       c.created_at AS createdAt, c.updated_at AS updatedAt
     FROM marketing_campaigns c JOIN projects p ON p.id = c.project_id
+    LEFT JOIN campaign_revisions cr ON cr.id = c.current_revision_id
   `;
   const mapCampaign = (row: Record<string, unknown>): MarketingCampaign => ({
     id: String(row.id),
@@ -366,9 +376,89 @@ export function createCreativeRouter({
     imageRefs: JSON.parse(String(row.imageRefsJson)) as CreativeImageRef[],
     templateId: row.templateId ? String(row.templateId) : null,
     layout: JSON.parse(String(row.layoutJson)) as CreativeLayout,
+    currentRevisionId: row.currentRevisionId ? String(row.currentRevisionId) : null,
+    revisionNumber: Number(row.revisionNumber ?? 0),
     createdAt: String(row.createdAt),
     updatedAt: String(row.updatedAt),
   });
+  const campaignSnapshot = (data: z.infer<typeof campaignInputSchema>) => ({
+    projectId: data.projectId,
+    templateId: data.templateId,
+    name: data.name,
+    platform: data.platform,
+    format: data.format,
+    headline: data.headline,
+    caption: data.caption,
+    hashtags: data.hashtags,
+    youtubeHashtags: data.youtubeHashtags,
+    cta: data.cta,
+    projectDescription: data.projectDescription,
+    adCopy: data.adCopy,
+    seoDescription: data.seoDescription,
+    youtubeTitle: data.youtubeTitle,
+    youtubeDescription: data.youtubeDescription,
+    imageRefs: data.imageRefs,
+    layout: data.layout,
+  });
+  const campaignSnapshotFromRow = (row: Record<string, unknown>) => ({
+    projectId: String(row.projectId),
+    templateId: row.templateId ? String(row.templateId) : null,
+    name: String(row.name),
+    platform: String(row.platform),
+    format: String(row.format),
+    headline: String(row.headline),
+    caption: String(row.caption),
+    hashtags: String(row.hashtags),
+    youtubeHashtags: String(row.youtubeHashtags),
+    cta: String(row.cta),
+    projectDescription: String(row.projectDescription),
+    adCopy: String(row.adCopy),
+    seoDescription: String(row.seoDescription),
+    youtubeTitle: String(row.youtubeTitle),
+    youtubeDescription: String(row.youtubeDescription),
+    imageRefs: JSON.parse(String(row.imageRefsJson)) as CreativeImageRef[],
+    layout: JSON.parse(String(row.layoutJson)) as CreativeLayout,
+  });
+  const ensureCampaignRevision = (
+    campaignId: string,
+    ownerId: string,
+    snapshot: Record<string, unknown>,
+  ): { id: string; revisionNumber: number } => {
+    const current = database.prepare(`
+      SELECT c.current_revision_id AS id, r.revision_number AS revisionNumber, r.snapshot_json AS snapshotJson
+      FROM marketing_campaigns c LEFT JOIN campaign_revisions r ON r.id = c.current_revision_id
+      WHERE c.id = ? AND c.owner_id = ?
+    `).get(campaignId, ownerId) as {
+      id: string | null;
+      revisionNumber: number | null;
+      snapshotJson: string | null;
+    } | undefined;
+    if (!current) throw new CreativeApiError(404, "Campaign not found.");
+    const snapshotJson = JSON.stringify(snapshot);
+    if (current.id && current.snapshotJson && current.snapshotJson === snapshotJson) {
+      return { id: current.id, revisionNumber: Number(current.revisionNumber) };
+    }
+    const revisionNumber = Number((database.prepare(`
+      SELECT COALESCE(MAX(revision_number), 0) + 1 AS nextVersion
+      FROM campaign_revisions WHERE campaign_id = ?
+    `).get(campaignId) as { nextVersion: number }).nextVersion);
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    database.transaction(() => {
+      database.prepare(`
+        INSERT INTO campaign_revisions (id, campaign_id, revision_number, snapshot_json, created_by, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(id, campaignId, revisionNumber, snapshotJson, ownerId, now);
+      database.prepare(`
+        UPDATE marketing_campaigns SET current_revision_id = ? WHERE id = ? AND owner_id = ?
+      `).run(id, campaignId, ownerId);
+    })();
+    return { id, revisionNumber };
+  };
+  const withRevision = (row: Record<string, unknown>, ownerId: string) => {
+    const revision = ensureCampaignRevision(String(row.id), ownerId, campaignSnapshotFromRow(row));
+    return { ...row, currentRevisionId: revision.id, revisionNumber: revision.revisionNumber };
+  };
   const validateCampaign = (
     input: z.infer<typeof campaignInputSchema>,
     ownerId: string,
@@ -581,7 +671,7 @@ export function createCreativeRouter({
     const user = currentUser(response);
     const rows = database.prepare(`${campaignSelect}
       WHERE c.owner_id = ? ORDER BY c.updated_at DESC LIMIT 100`).all(user.id) as Array<Record<string, unknown>>;
-    response.json(rows.map(mapCampaign));
+    response.json(rows.map((row) => mapCampaign(withRevision(row, user.id))));
   });
 
   router.get("/campaigns/:campaignId", (request, response) => {
@@ -589,7 +679,7 @@ export function createCreativeRouter({
     const row = database.prepare(`${campaignSelect}
       WHERE c.id = ? AND c.owner_id = ?`).get(routeParam(request, "campaignId"), user.id) as Record<string, unknown> | undefined;
     if (!row) throw new CreativeApiError(404, "Campaign not found.");
-    response.json(mapCampaign(row));
+    response.json(mapCampaign(withRevision(row, user.id)));
   });
 
   router.post("/campaigns", (request, response) => {
@@ -615,10 +705,108 @@ export function createCreativeRouter({
       parsed.data.youtubeDescription, parsed.data.status, JSON.stringify(parsed.data.imageRefs),
       JSON.stringify(parsed.data.layout), now, now,
     );
+    ensureCampaignRevision(id, user.id, campaignSnapshot(parsed.data));
     logActivity(database, user.id, "creative.campaign_created", "campaign", id, { projectId: parsed.data.projectId });
     const row = database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
       .get(id, user.id) as Record<string, unknown>;
     response.status(201).json(mapCampaign(row));
+  });
+
+  router.post("/campaigns/:campaignId/export", uploadCreative.single("file"), async (request, response) => {
+    const user = currentUser(response);
+    const campaignId = routeParam(request, "campaignId");
+    const row = database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
+      .get(campaignId, user.id) as Record<string, unknown> | undefined;
+    if (!row) throw new CreativeApiError(404, "Campaign not found.");
+    validateProject(String(row.projectId), user.id);
+    const revision = ensureCampaignRevision(campaignId, user.id, campaignSnapshotFromRow(row));
+    const file = request.file;
+    if (!file) throw new CreativeApiError(400, "Choose a PNG creative to save for review.");
+    const parsedSlot = z.string().regex(/^(main|slide-[1-9][0-9]?)$/).safeParse(request.body.slot ?? "main");
+    if (!parsedSlot.success) throw new CreativeApiError(400, "Creative export slot is invalid.");
+    const detectedType = await fileTypeFromBuffer(file.buffer);
+    if (detectedType?.mime !== "image/png") {
+      throw new CreativeApiError(415, "Creative exports must be PNG files.");
+    }
+    let dimensions: { width?: number; height?: number };
+    try {
+      dimensions = imageSize(file.buffer);
+    } catch {
+      throw new CreativeApiError(415, "The creative export is not a readable PNG.");
+    }
+    const width = Number(dimensions.width);
+    const height = Number(dimensions.height);
+    if (!width || !height || width * height > 50_000_000) {
+      throw new CreativeApiError(413, "Creative export dimensions exceed the supported limit.");
+    }
+    const id = randomUUID();
+    const storageKey = `${randomUUID()}.png`;
+    const now = new Date().toISOString();
+    const filename = `${slugify(String(row.name)) || "thrayee-creative"}.png`;
+    const sha256 = createHash("sha256").update(file.buffer).digest("hex");
+    const temporaryPath = path.join(stagingDirectory, `${randomUUID()}.creative.png`);
+    try {
+      await writeFile(temporaryPath, file.buffer, { flag: "wx" });
+      await storage.putFile(temporaryPath, storageKey);
+      database.transaction(() => {
+        database.prepare(`
+          INSERT INTO creative_exports (
+            id, campaign_id, revision_id, project_id, storage_key, filename,
+            mime_type, size_bytes, sha256, width, height, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'image/png', ?, ?, ?, ?, ?)
+        `).run(
+          id, campaignId, revision.id, String(row.projectId), storageKey, filename,
+          file.size, sha256, width, height, now,
+        );
+        createAssetReview(database, {
+          projectId: String(row.projectId),
+          ownerId: user.id,
+          assetType: "creative",
+          assetId: campaignId,
+          versionId: id,
+          familyId: `creative:${campaignId}:${parsedSlot.data}`,
+          storageKey,
+          filename,
+          mimeType: "image/png",
+          sizeBytes: file.size,
+          width,
+          height,
+          metadata: {
+            exportId: id,
+            campaignId,
+            campaignRevisionId: revision.id,
+            slot: parsedSlot.data,
+            sha256,
+            campaignSnapshot: campaignSnapshotFromRow(row),
+          },
+          createdAt: now,
+        });
+        database.prepare("UPDATE marketing_campaigns SET status = 'exported', updated_at = ? WHERE id = ? AND owner_id = ?")
+          .run(now, campaignId, user.id);
+        setProjectWorkflowStatus(database, String(row.projectId), "ready-for-review");
+        logActivity(database, user.id, "creative.export_saved_for_review", "campaign", campaignId, {
+          projectId: String(row.projectId),
+          exportId: id,
+          revisionId: revision.id,
+        });
+      })();
+    } catch (error) {
+      await storage.delete(storageKey).catch(() => undefined);
+      await unlink(temporaryPath).catch(() => undefined);
+      throw error;
+    }
+    const review = database.prepare(`
+      SELECT id, version_number AS versionNumber FROM asset_reviews WHERE version_id = ?
+    `).get(id) as { id: string; versionNumber: number };
+    const result: CreativeExportResult = {
+      id,
+      reviewId: review.id,
+      versionNumber: review.versionNumber,
+      filename,
+      previewUrl: `/api/workflow/reviews/${encodeURIComponent(review.id)}/preview`,
+      downloadUrl: `/api/workflow/reviews/${encodeURIComponent(review.id)}/download`,
+    };
+    response.status(201).json(result);
   });
 
   router.patch("/campaigns/:campaignId", (request, response) => {
@@ -626,8 +814,8 @@ export function createCreativeRouter({
     if (!parsed.success) throw new CreativeApiError(400, "Provide valid campaign details and creative settings.");
     const user = currentUser(response);
     const campaignId = routeParam(request, "campaignId");
-    const existing = database.prepare("SELECT id FROM marketing_campaigns WHERE id = ? AND owner_id = ?")
-      .get(campaignId, user.id);
+    const existing = database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
+      .get(campaignId, user.id) as Record<string, unknown> | undefined;
     if (!existing) throw new CreativeApiError(404, "Campaign not found.");
     validateCampaign(parsed.data, user.id);
     const now = new Date().toISOString();
@@ -646,10 +834,11 @@ export function createCreativeRouter({
       parsed.data.status, JSON.stringify(parsed.data.imageRefs), JSON.stringify(parsed.data.layout),
       now, campaignId, user.id,
     );
+    ensureCampaignRevision(campaignId, user.id, campaignSnapshot(parsed.data));
     logActivity(database, user.id, "creative.campaign_updated", "campaign", campaignId, { projectId: parsed.data.projectId });
     const row = database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
       .get(campaignId, user.id) as Record<string, unknown>;
-    response.json(mapCampaign(row));
+    response.json(mapCampaign(withRevision(row, user.id)));
   });
 
   router.post("/generate", generationLimiter, async (request, response) => {
@@ -696,7 +885,7 @@ export function createCreativeRouter({
     }
     if (error instanceof multer.MulterError) {
       response.status(error.code === "LIMIT_FILE_SIZE" ? 413 : 400)
-        .json({ error: error.code === "LIMIT_FILE_SIZE" ? "Logo files must be 5 MB or smaller." : "Choose one logo file." });
+        .json({ error: error.code === "LIMIT_FILE_SIZE" ? "Uploaded files exceed the configured size limit." : "Choose one file." });
       return;
     }
     next(error);
@@ -713,16 +902,6 @@ function isUniqueConstraint(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "SQLITE_CONSTRAINT_UNIQUE";
 }
 
-function logActivity(
-  database: Database.Database,
-  actorUserId: string,
-  eventType: string,
-  targetType: string,
-  targetId: string,
-  details: Record<string, unknown>,
-): void {
-  database.prepare(`
-    INSERT INTO activity_logs (id, actor_user_id, event_type, target_type, target_id, details_json, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(randomUUID(), actorUserId, eventType, targetType, targetId, JSON.stringify(details), new Date().toISOString());
+function slugify(value: string): string {
+  return value.normalize("NFKD").replace(/[^\w -]/g, "").trim().replace(/\s+/g, "-").toLowerCase().slice(0, 80);
 }

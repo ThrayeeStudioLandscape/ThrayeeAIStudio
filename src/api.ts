@@ -1,10 +1,13 @@
 import type {
   AuthUser,
+  ApprovalCenterData,
+  AssetReviewItem,
   BrandSettings,
   CampaignStatus,
   CreativeFormat,
   CreativeImage,
   CreativeImageRef,
+  CreativeExportResult,
   CreativeLayout,
   CreativePlatform,
   CreativeTemplate,
@@ -18,6 +21,7 @@ import type {
   ProcessingJobLog,
   Project,
   ProjectCategory,
+  ProjectActivity,
   ProjectStatus,
   VideoAsset,
   VideoGenerationSettings,
@@ -108,6 +112,8 @@ export const api = {
   retryPhotoJob: (jobId: string) => request<PhotoProcessingJob>(`/api/photo-jobs/${jobId}/retry`, jsonPost({})),
   decidePhotoJob: (jobId: string, status: "approved" | "rejected") =>
     request<PhotoProcessingJob>(`/api/photo-jobs/${jobId}/approval`, { ...jsonPost({ status }), method: "PATCH" }),
+  regeneratePhotoJob: (jobId: string) =>
+    request<PhotoProcessingJob>(`/api/photo-jobs/${jobId}/regenerate`, jsonPost({})),
   getPhotoJobLogs: (jobId: string) => request<ProcessingJobLog[]>(`/api/photo-jobs/${jobId}/logs`),
   getCreativeStatus: () => request<{ configured: boolean; message: string }>("/api/creative/status"),
   getBrandSettings: () => request<BrandSettings>("/api/creative/brand"),
@@ -152,6 +158,14 @@ export const api = {
     ...jsonPost(values),
     method: id ? "PATCH" : "POST",
   }),
+  saveCampaignExport: (campaignId: string, file: File, slot: string, onProgress: (progress: number) => void) =>
+    uploadSingleFile<CreativeExportResult>(
+      `/api/creative/campaigns/${campaignId}/export`,
+      "file",
+      file,
+      onProgress,
+      { slot },
+    ),
   generateCreativeText: (values: { projectId: string; kind: CreativeTextKind; instructions: string }) =>
     request<{ content: string }>("/api/creative/generate", jsonPost(values)),
   getVideoCapabilities: () => request<VideoStudioCapabilities>("/api/video/status"),
@@ -168,6 +182,8 @@ export const api = {
   getVideoJob: (jobId: string) => request<VideoJob>(`/api/video/jobs/${jobId}`),
   getVideoJobLogs: (jobId: string) => request<VideoJobLog[]>(`/api/video/jobs/${jobId}/logs`),
   retryVideoJob: (jobId: string) => request<VideoJob>(`/api/video/jobs/${jobId}/retry`, jsonPost({})),
+  regenerateVideoJob: (jobId: string) =>
+    request<VideoJob>(`/api/video/jobs/${jobId}/regenerate`, jsonPost({})),
   reviewVideoJob: (jobId: string, status: "approved" | "rejected") =>
     request<VideoJob>(`/api/video/jobs/${jobId}/review`, { ...jsonPost({ status }), method: "PATCH" }),
   uploadMedia: async (projectId: string, file: File, onProgress: (progress: number) => void) => {
@@ -176,6 +192,34 @@ export const api = {
     return uploaded[0];
   },
   deleteMedia: (mediaId: string) => request<{ ok: boolean }>(`/api/media/${mediaId}`, { method: "DELETE" }),
+  getApprovalCenter: () => request<ApprovalCenterData>("/api/workflow/approvals"),
+  reviewAsset: (reviewId: string, status: "approved" | "rejected" | "changes_requested", comment?: string) =>
+    request<AssetReviewItem>(`/api/workflow/reviews/${reviewId}`, {
+      ...jsonPost({ status, comment }),
+      method: "PATCH",
+    }),
+  addReviewComment: (reviewId: string, body: string) =>
+    request<{ id: string; body: string; actorName: string; createdAt: string }>(
+      `/api/workflow/reviews/${reviewId}/comments`,
+      jsonPost({ body }),
+    ),
+  getReviewHistory: (reviewId: string) =>
+    request<AssetReviewItem[]>(`/api/workflow/reviews/${reviewId}/history`),
+  getProjectActivity: (projectId: string) =>
+    request<ProjectActivity[]>(`/api/workflow/projects/${projectId}/activity`),
+  downloadProjectPackage: async (projectId: string, reviewIds?: string[]) => {
+    const url = `/api/workflow/projects/${projectId}/package`;
+    const response = await fetch(url, {
+      method: reviewIds ? "POST" : "GET",
+      credentials: "same-origin",
+      ...(reviewIds ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reviewIds }) } : {}),
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null) as { error?: string } | null;
+      throw new ApiRequestError(response.status, body?.error || `Request failed (${response.status}).`);
+    }
+    return response.blob();
+  },
 };
 
 function jsonPost(body: unknown): RequestInit {
@@ -219,11 +263,18 @@ function uploadFiles<T>(url: string, files: File[], onProgress: (progress: numbe
   });
 }
 
-function uploadSingleFile<T>(url: string, fieldName: string, file: File, onProgress: (progress: number) => void): Promise<T> {
+function uploadSingleFile<T>(
+  url: string,
+  fieldName: string,
+  file: File,
+  onProgress: (progress: number) => void,
+  fields: Record<string, string> = {},
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     const body = new FormData();
     body.append(fieldName, file);
+    for (const [name, value] of Object.entries(fields)) body.append(name, value);
     xhr.open("POST", url);
     xhr.withCredentials = true;
     xhr.upload.onprogress = (event) => {

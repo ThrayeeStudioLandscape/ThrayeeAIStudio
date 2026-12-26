@@ -1,10 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { LoaderCircle } from "lucide-react";
 import { ApiRequestError, api, type ProjectInput } from "./api";
 import AuthScreen from "./components/AuthScreen";
 import ProjectDialog from "./components/ProjectDialog";
 import StudioShell, { type StudioSection } from "./components/StudioShell";
-import ComingSoonPage from "./pages/ComingSoonPage";
 import DashboardPage from "./pages/DashboardPage";
 import AIPhotoStudioPage from "./pages/AIPhotoStudioPage";
 import CreativeStudioPage from "./pages/CreativeStudioPage";
@@ -13,6 +12,7 @@ import ProjectWorkspacePage from "./pages/ProjectWorkspacePage";
 import ProjectsPage from "./pages/ProjectsPage";
 import SettingsPage from "./pages/SettingsPage";
 import VideoStudioPage from "./pages/VideoStudioPage";
+import ApprovalCenterPage from "./pages/ApprovalCenterPage";
 import type { AuthUser, Project } from "../server/types";
 
 function App() {
@@ -22,6 +22,7 @@ function App() {
   const [bootstrapping, setBootstrapping] = useState(true);
   const [section, setSection] = useState<StudioSection>("dashboard");
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+  const [campaignToOpen, setCampaignToOpen] = useState<string | null>(null);
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
   const [savingProject, setSavingProject] = useState(false);
@@ -88,6 +89,12 @@ function App() {
     }
   };
 
+  const openCampaignById = (campaignId: string) => {
+    setCampaignToOpen(campaignId);
+    setSection("creative");
+  };
+  const clearCampaignToOpen = useCallback(() => setCampaignToOpen(null), []);
+
   const openCreateDialog = () => {
     setEditingProject(null);
     setProjectDialogOpen(true);
@@ -143,11 +150,16 @@ function App() {
     if (section === "media") return <MediaLibraryPage onOpenProject={(id) => void openProjectById(id)} />;
     if (section === "settings") return <SettingsPage user={user} onUserUpdated={setUser} />;
     if (section === "ai-photo") return <AIPhotoStudioPage />;
-    if (section === "creative") return <CreativeStudioPage />;
+    if (section === "creative") return <CreativeStudioPage
+      initialCampaignId={campaignToOpen}
+      onInitialCampaignOpened={clearCampaignToOpen}
+    />;
     if (section === "video") return <VideoStudioPage />;
-    if (section === "approvals") {
-      return <ComingSoonPage section={section} onBack={() => setSection("dashboard")} />;
-    }
+    if (section === "approvals") return <ApprovalCenterPage
+      onOpenProject={(projectId) => void openProjectById(projectId)}
+      onNavigate={(nextSection) => setSection(nextSection)}
+      onOpenCreative={openCampaignById}
+    />;
     return <DashboardPage onOpenProject={openProject} onCreateProject={openCreateDialog} onViewProjects={() => setSection("projects")} />;
   };
 

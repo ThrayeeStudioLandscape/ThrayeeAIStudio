@@ -45,6 +45,13 @@ import {
   type VideoProcessingProvider,
 } from "./video-processing.js";
 import { createVideoRouter } from "./video.js";
+import { logActivity } from "./activity.js";
+import {
+  createAssetReview,
+  projectReviewWorkflowStatus,
+  setProjectWorkflowStatus,
+} from "./review-store.js";
+import { createWorkflowRouter } from "./workflow.js";
 
 const sessionCookieName = "thrayee_session";
 const sessionLifetimeMs = 7 * 24 * 60 * 60 * 1000;
@@ -296,23 +303,10 @@ function isUniqueConstraint(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "SQLITE_CONSTRAINT_UNIQUE";
 }
 
-function logActivity(
-  database: Database.Database,
-  actorUserId: string | null,
-  eventType: string,
-  targetType: string,
-  targetId: string | null,
-  details: Record<string, unknown> = {},
-): void {
-  database.prepare(`
-    INSERT INTO activity_logs (id, actor_user_id, event_type, target_type, target_id, details_json, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(randomUUID(), actorUserId, eventType, targetType, targetId, JSON.stringify(details), new Date().toISOString());
-}
-
 function projectQuery(): string {
   return `
     SELECT p.id, p.name, p.client_name AS clientName, p.location, p.category, p.status,
+      p.workflow_status AS workflowStatus,
       p.description, p.created_at AS createdAt, p.updated_at AS updatedAt,
       p.archived_at AS archivedAt, p.cover_media_id AS coverMediaId,
       COUNT(m.id) AS mediaCount
@@ -329,6 +323,7 @@ function mapProject(row: Record<string, unknown>): Project {
     location: String(row.location),
     category: row.category as ProjectCategory,
     status: row.status as ProjectStatus,
+    workflowStatus: row.workflowStatus as Project["workflowStatus"],
     description: String(row.description),
     createdAt: String(row.createdAt),
     updatedAt: String(row.updatedAt),
@@ -506,7 +501,7 @@ export function createApp({
     role: "analysis" | "mask" | "processed",
     asset: { mimeType: string; base64: string },
     row: Record<string, unknown>,
-  ): Promise<{ key: string; mimeType: string }> => {
+  ): Promise<{ key: string; mimeType: string; sizeBytes: number; width: number; height: number; sha256: string }> => {
     if (asset.base64.length > Math.ceil(maxProcessingAssetBytes * 4 / 3) + 8
       || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(asset.base64)) {
       throw new ApiError(502, `GPU service returned an invalid ${role} image.`);
@@ -551,7 +546,14 @@ export function createApp({
       await removeIfPresent(tempPath);
       throw error;
     }
-    return { key, mimeType: detectedType.mime };
+    return {
+      key,
+      mimeType: detectedType.mime,
+      sizeBytes: bytes.length,
+      width,
+      height,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    };
   };
 
   const refreshPhotoJob = async (jobId: string, ownerId: string) => {
@@ -587,13 +589,21 @@ export function createApp({
             mask: "mask_mime_type",
             processed: "result_mime_type",
           };
-          const assetsToStore: Array<{ role: keyof typeof assetColumns; key: string; mimeType: string }> = [];
+          const assetsToStore: Array<{
+            role: keyof typeof assetColumns;
+            key: string;
+            mimeType: string;
+            sizeBytes: number;
+            width: number;
+            height: number;
+            sha256: string;
+          }> = [];
           for (const role of ["analysis", "mask", "processed"] as const) {
             const asset = result.assets[role];
             if (!asset) continue;
             const saved = await saveProcessingAsset(role, asset, row);
             savedKeys.push(saved.key);
-            assetsToStore.push({ role, key: saved.key, mimeType: saved.mimeType });
+            assetsToStore.push({ role, ...saved });
           }
           const now = new Date().toISOString();
           database.transaction(() => {
@@ -609,6 +619,42 @@ export function createApp({
                   completed_at = ?, updated_at = ?
               WHERE id = ?
             `).run(result.modelName ?? null, result.modelVersion ?? null, now, now, jobId);
+            if (stage === "cleaning") {
+              const processed = assetsToStore.find((asset) => asset.role === "processed");
+              if (!processed || !row.mediaId || !row.ownerId) {
+                throw new ApiError(502, "Completed cleaning job is missing its project media owner.");
+              }
+              createAssetReview(database, {
+                projectId: String(row.projectId),
+                ownerId: String(row.ownerId),
+                assetType: "photo-processed",
+                assetId: String(row.mediaId),
+                versionId: jobId,
+                familyId: `photo-processed:${String(row.mediaId)}`,
+                storageKey: processed.key,
+                filename: `cleaned-${String(row.originalName)}`,
+                mimeType: processed.mimeType,
+                sizeBytes: processed.sizeBytes,
+                width: processed.width,
+                height: processed.height,
+                metadata: {
+                  processingJobId: jobId,
+                  modelName: result.modelName ?? null,
+                  modelVersion: result.modelVersion ?? null,
+                  settings: JSON.parse(String(row.settingsJson)),
+                  sha256: processed.sha256,
+                },
+                createdAt: now,
+              });
+              setProjectWorkflowStatus(database, String(row.projectId), "ready-for-review");
+            }
+            logActivity(database, ownerId, "photo-processing.completed", "processing-job", jobId, {
+              projectId: String(row.projectId),
+              mediaId: String(row.mediaId),
+              stage,
+              modelName: result.modelName ?? null,
+              modelVersion: result.modelVersion ?? null,
+            });
           })();
           logProcessingJob(database, jobId, "info", `${stage === "analysis" ? "Analysis and mask" : "Cleaned image"} completed.`);
         } catch (error) {
@@ -748,9 +794,11 @@ export function createApp({
       );
       logProcessingJob(database, id, "info", `${parsed.data.stage === "analysis" ? "Analysis" : "Cleaning"} requested by the user.`);
       logActivity(database, user.id, "photo-processing.requested", "processing-job", id, {
+        projectId,
         mediaId: media.id,
         stage: parsed.data.stage,
       });
+      setProjectWorkflowStatus(database, projectId, "processing");
     })();
     await sendPhotoJobToProcessor(id, user.id);
     const row = photoJobForOwner(id, user.id);
@@ -761,6 +809,38 @@ export function createApp({
   app.get("/api/photo-jobs/:jobId", requireAuth, async (request, response) => {
     const user = currentUser(response);
     response.json(await refreshPhotoJob(routeParam(request, "jobId"), user.id));
+  });
+
+  app.post("/api/photo-jobs/:jobId/regenerate", requireAuth, async (request, response) => {
+    const user = currentUser(response);
+    const previous = photoJobForOwner(routeParam(request, "jobId"), user.id);
+    if (!previous) throw new ApiError(404, "Photo processing job not found.");
+    if (previous.stage !== "cleaning" || previous.status !== "completed") {
+      throw new ApiError(409, "Only completed cleaned images can be regenerated.");
+    }
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    database.transaction(() => {
+      database.prepare(`
+        INSERT INTO processing_jobs (
+          id, project_id, media_id, job_type, status, attempt_count, created_at, updated_at,
+          stage, parent_job_id, settings_json, mask_edits_json, approval_status
+        ) VALUES (?, ?, ?, 'landscape_photo', 'queued', 0, ?, ?, 'cleaning', ?, ?, ?, 'pending')
+      `).run(
+        id, previous.projectId, previous.mediaId, now, now,
+        previous.parentJobId, String(previous.settingsJson), String(previous.maskEditsJson),
+      );
+      logProcessingJob(database, id, "info", "Regeneration requested from a reviewed asset.");
+      logActivity(database, user.id, "photo-processing.regenerated", "processing-job", id, {
+        parentJobId: String(previous.id),
+        projectId: String(previous.projectId),
+      });
+      setProjectWorkflowStatus(database, String(previous.projectId), "processing");
+    })();
+    await sendPhotoJobToProcessor(id, user.id);
+    const row = photoJobForOwner(id, user.id);
+    if (!row) throw new ApiError(500, "The regenerated photo processing job could not be loaded.");
+    response.status(202).json(mapPhotoJob(row));
   });
 
   app.post("/api/photo-jobs/:jobId/retry", requireAuth, async (request, response) => {
@@ -778,6 +858,10 @@ export function createApp({
           WHERE id = ?
         `).run(new Date().toISOString(), jobId);
         logProcessingJob(database, jobId, "info", "Retry requested by the user.");
+        logActivity(database, user.id, "photo-processing.retry_requested", "processing-job", jobId, {
+          projectId: String(row.projectId),
+          stage: String(row.stage),
+        });
       } catch (error) {
         const message = error instanceof Error ? error.message : "The GPU service could not retry this job.";
         database.prepare(`
@@ -806,8 +890,22 @@ export function createApp({
     database.prepare(`
       UPDATE processing_jobs SET approval_status = ?, approved_at = ?, updated_at = ? WHERE id = ?
     `).run(parsed.data.status, decidedAt, decidedAt, row.id);
+    database.prepare(`
+      UPDATE asset_reviews
+      SET status = ?, reviewed_at = ?, reviewed_by = ?, updated_at = ?
+      WHERE version_id = ? AND owner_id = ?
+    `).run(parsed.data.status, decidedAt, user.id, decidedAt, row.id, user.id);
+    if (parsed.data.status === "rejected") {
+      setProjectWorkflowStatus(database, String(row.projectId), "changes-requested");
+    } else {
+      setProjectWorkflowStatus(database, String(row.projectId), projectReviewWorkflowStatus(database, String(row.projectId)));
+    }
     logProcessingJob(database, String(row.id), "info", `Image ${parsed.data.status} by the user.`);
-    logActivity(database, user.id, `photo-processing.${parsed.data.status}`, "processing-job", String(row.id));
+    logActivity(database, user.id, `photo-processing.${parsed.data.status}`, "processing-job", String(row.id), {
+      projectId: String(row.projectId),
+      mediaId: String(row.mediaId),
+      versionId: String(row.id),
+    });
     const updated = photoJobForOwner(String(row.id), user.id);
     if (!updated) throw new ApiError(404, "Photo processing job not found.");
     response.json(mapPhotoJob(updated));
@@ -985,6 +1083,12 @@ export function createApp({
         WHERE p.owner_id = ? AND j.status IN ('queued', 'running')
       `, user.id),
       pendingApprovals: scalar(`
+        SELECT COUNT(*) AS count FROM asset_reviews r
+        WHERE r.owner_id = ? AND r.status IN ('pending', 'changes_requested')
+          AND r.version_number = (
+            SELECT MAX(latest.version_number) FROM asset_reviews latest WHERE latest.family_id = r.family_id
+          )
+      `, user.id) + scalar(`
         SELECT COUNT(*) AS count FROM approvals a JOIN projects p ON p.id = a.project_id
         WHERE p.owner_id = ? AND a.status = 'pending'
       `, user.id),
@@ -1033,7 +1137,8 @@ export function createApp({
     `).run(id, user.id, value.name, value.clientName, value.location, value.category, value.status, value.description, now, now);
     logActivity(database, user.id, "project.created", "project", id);
     response.status(201).json({
-      id, ...value, createdAt: now, updatedAt: now, archivedAt: null, coverMediaId: null, mediaCount: 0,
+      id, ...value, workflowStatus: "draft", createdAt: now, updatedAt: now,
+      archivedAt: null, coverMediaId: null, mediaCount: 0,
     } satisfies Project);
   });
 
@@ -1200,9 +1305,26 @@ export function createApp({
               item.sizeBytes, item.sha256, item.createdAt, item.width, item.height, item.projectId, item.sha256,
             );
             if (result.changes !== 1) throw new ApiError(409, `${item.originalName} is already in this project.`);
+            createAssetReview(database, {
+              projectId: item.projectId,
+              ownerId: user.id,
+              assetType: "photo-original",
+              assetId: item.id,
+              versionId: item.id,
+              familyId: `photo-original:${item.id}`,
+              storageKey: item.storageKey,
+              filename: item.originalName,
+              mimeType: item.mimeType,
+              sizeBytes: item.sizeBytes,
+              width: item.width,
+              height: item.height,
+              metadata: { sha256: item.sha256 },
+              createdAt: item.createdAt,
+            });
           }
           database.prepare("UPDATE projects SET cover_media_id = COALESCE(cover_media_id, ?), updated_at = ? WHERE id = ?")
             .run(records[0].id, new Date().toISOString(), projectId);
+          setProjectWorkflowStatus(database, projectId, "uploaded");
           logActivity(database, user.id, "media.uploaded", "project", projectId, { count: records.length });
         })();
         response.status(201).json(records.map((item) => ({
@@ -1292,6 +1414,7 @@ export function createApp({
         if (database.prepare("SELECT 1 FROM video_job_photo_sources WHERE media_id = ? LIMIT 1").get(row.id)) {
           throw new ApiError(409, "This photo is attached to a video job and can no longer be deleted.");
         }
+        database.prepare("DELETE FROM asset_reviews WHERE version_id = ?").run(row.id);
         database.prepare("DELETE FROM media WHERE id = ?").run(row.id);
         database.prepare(`
           UPDATE projects
@@ -1352,6 +1475,12 @@ export function createApp({
     requireAuth,
     currentUser,
     provider: videoProcessor,
+  }));
+  app.use("/api/workflow", createWorkflowRouter({
+    database,
+    storage,
+    requireAuth,
+    currentUser,
   }));
 
   const errorHandler: ErrorRequestHandler = (error, _request, response, next) => {

@@ -721,3 +721,26 @@ h1, h2, h3, p { margin: 0; }
   .auth-form-wrap h2 { font-size: 24px; }
   .auth-form { margin-top: 20px; }
 }
+
+.workflow-chip { display: inline-flex; width: fit-content; margin-top: 8px; padding: 4px 7px; border-radius: 4px; background: #edf1e9; color: #64745d; font-size: 8px; font-weight: 700; }
+.workflow-draft { background: #f0f0eb; color: #777b70; }
+.workflow-uploaded, .workflow-processing { background: #edf0e3; color: #778047; }
+.workflow-ready-for-review, .workflow-changes-requested { background: #f6f0df; color: #927441; }
+.workflow-approved { background: #e8f1e7; color: #4e754f; }
+.workflow-exported { background: #e8ece8; color: #617062; }
+.workflow-published { background: #e7eef1; color: #54717e; }
+.detail-meta .workflow-chip { margin-top: 0; padding: 4px 7px; }
+.project-activity { margin-top: 28px; padding: 17px 18px; border: 1px solid #e8e9e2; border-radius: 7px; background: #fff; }
+.project-activity-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid #eff0eb; }
+.project-activity-heading .eyebrow { gap: 5px; }
+.project-activity-heading h2 { margin-top: 6px; color: #3c443b; font-family: Manrope, sans-serif; font-size: 14px; font-weight: 700; }
+.project-activity-heading > span { color: #96998f; font-size: 9px; }
+.activity-list { display: flex; flex-direction: column; gap: 0; margin: 0; padding: 5px 0 0; list-style: none; }
+.activity-list li { position: relative; display: flex; gap: 12px; padding: 11px 0; }
+.activity-list li + li { border-top: 1px solid #f1f2ed; }
+.activity-dot { flex: 0 0 7px; width: 7px; height: 7px; margin: 4px 0 0 3px; border-radius: 50%; background: #829a7c; box-shadow: 0 0 0 4px #eff3ed; }
+.activity-list li > div { min-width: 0; }
+.activity-list strong { color: #4b5449; font-size: 10px; font-weight: 600; text-transform: capitalize; }
+.activity-list p { margin-top: 3px; color: #8c9288; font-size: 9px; text-transform: capitalize; }
+.activity-list small { display: block; margin-top: 5px; color: #a0a398; font-size: 8px; }
+.activity-empty { padding: 22px 0 8px; color: #999d94; font-size: 10px; text-align: center; }

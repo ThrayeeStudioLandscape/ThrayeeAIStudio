@@ -1,4 +1,13 @@
 export type ProjectStatus = "planning" | "in-progress" | "completed";
+export type ProjectWorkflowStatus =
+  | "draft"
+  | "uploaded"
+  | "processing"
+  | "ready-for-review"
+  | "changes-requested"
+  | "approved"
+  | "exported"
+  | "published";
 export type ProjectCategory =
   | "residential-landscaping"
   | "villa-landscaping"
@@ -16,6 +25,7 @@ export interface Project {
   location: string;
   category: ProjectCategory;
   status: ProjectStatus;
+  workflowStatus: ProjectWorkflowStatus;
   description: string;
   createdAt: string;
   updatedAt: string;
@@ -183,8 +193,86 @@ export interface MarketingCampaign {
   imageRefs: CreativeImageRef[];
   templateId: string | null;
   layout: CreativeLayout;
+  currentRevisionId: string | null;
+  revisionNumber: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CreativeExportResult {
+  id: string;
+  reviewId: string;
+  versionNumber: number;
+  filename: string;
+  previewUrl: string;
+  downloadUrl: string;
+}
+
+export type AssetReviewType = "photo-original" | "photo-processed" | "creative" | "video";
+export type AssetReviewStatus = "pending" | "approved" | "rejected" | "changes_requested";
+
+export interface ReviewComment {
+  id: string;
+  body: string;
+  actorName: string;
+  createdAt: string;
+}
+
+export interface AssetReviewItem {
+  id: string;
+  projectId: string;
+  projectName: string;
+  assetType: AssetReviewType;
+  assetId: string;
+  versionId: string;
+  familyId: string;
+  versionNumber: number;
+  status: AssetReviewStatus;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number | null;
+  width: number | null;
+  height: number | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  reviewedAt: string | null;
+  isCurrent: boolean;
+  previewUrl: string;
+  downloadUrl: string;
+  comments: ReviewComment[];
+}
+
+export interface ApprovalCounts {
+  pending: number;
+  approved: number;
+  rejected: number;
+  changesRequested: number;
+  failures: number;
+}
+
+export interface ApprovalCenterData {
+  items: AssetReviewItem[];
+  counts: ApprovalCounts;
+  failures: WorkflowFailure[];
+}
+
+export interface WorkflowFailure {
+  id: string;
+  projectId: string;
+  projectName: string;
+  assetType: "photo" | "video";
+  errorMessage: string;
+  createdAt: string;
+}
+
+export interface ProjectActivity {
+  id: string;
+  eventType: string;
+  targetType: string;
+  targetId: string | null;
+  actorName: string;
+  details: Record<string, unknown>;
+  createdAt: string;
 }
 
 export interface AuthUser {

@@ -27,13 +27,13 @@ export type StudioSection =
   | "media"
   | "settings";
 
-const navigation: Array<{ id: StudioSection; label: string; icon: typeof PanelsTopLeft; comingSoon?: boolean }> = [
+const navigation: Array<{ id: StudioSection; label: string; icon: typeof PanelsTopLeft }> = [
   { id: "dashboard", label: "Dashboard", icon: PanelsTopLeft },
   { id: "projects", label: "Projects", icon: FolderKanban },
   { id: "ai-photo", label: "AI Photo Studio", icon: Sparkles },
   { id: "creative", label: "Creative Studio", icon: Image },
   { id: "video", label: "Video Studio", icon: Clapperboard },
-  { id: "approvals", label: "Approval Center", icon: Check, comingSoon: true },
+  { id: "approvals", label: "Approval Center", icon: Check },
   { id: "media", label: "Media Library", icon: Image },
 ];
 
@@ -75,7 +75,7 @@ export default function StudioShell({
         </a>
         <div className="workspace-label">WORKSPACE</div>
         <nav className="sidebar-navigation" aria-label="Main navigation">
-          {navigation.map(({ id, label, icon: Icon, comingSoon }) => (
+          {navigation.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               className={`nav-item ${activeSection === id ? "active" : ""}`}
@@ -83,7 +83,6 @@ export default function StudioShell({
               onClick={() => onNavigate(id)}
             >
               <Icon size={16} strokeWidth={1.7} /><span>{label}</span>
-              {comingSoon && <span className="nav-soon">SOON</span>}
             </button>
           ))}
         </nav>

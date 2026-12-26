@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent, type RefObject } from "react";
 import {
   AlertCircle,
   BadgeCheck,
@@ -70,7 +70,10 @@ const canvasDimensions: Record<CreativeFormat, { width: number; height: number }
   "before-after": { width: 1080, height: 1350 },
 };
 
-type CampaignDraft = Omit<MarketingCampaign, "id" | "projectName" | "createdAt" | "updatedAt">;
+type CampaignDraft = Omit<
+  MarketingCampaign,
+  "id" | "projectName" | "createdAt" | "updatedAt" | "currentRevisionId" | "revisionNumber"
+>;
 
 const emptyDraft = (projectId: string, brand?: BrandSettings): CampaignDraft => ({
   projectId,
@@ -93,7 +96,15 @@ const emptyDraft = (projectId: string, brand?: BrandSettings): CampaignDraft => 
   layout: { ...blankLayout },
 });
 
-export default function CreativeStudioPage() {
+interface CreativeStudioPageProps {
+  initialCampaignId?: string | null;
+  onInitialCampaignOpened?: () => void;
+}
+
+export default function CreativeStudioPage({
+  initialCampaignId = null,
+  onInitialCampaignOpened,
+}: CreativeStudioPageProps) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [brand, setBrand] = useState<BrandSettings | null>(null);
   const [campaigns, setCampaigns] = useState<MarketingCampaign[]>([]);
@@ -256,7 +267,7 @@ export default function CreativeStudioPage() {
     setTab("editor");
   };
 
-  const openCampaign = async (campaign: MarketingCampaign) => {
+  const openCampaign = useCallback(async (campaign: MarketingCampaign) => {
     setCampaignId(campaign.id);
     setDraft({
       projectId: campaign.projectId,
@@ -283,7 +294,14 @@ export default function CreativeStudioPage() {
     setError("");
     setMessage("");
     setTab("editor");
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!initialCampaignId || loading) return;
+    const campaign = campaigns.find((item) => item.id === initialCampaignId);
+    if (campaign) void openCampaign(campaign);
+    onInitialCampaignOpened?.();
+  }, [campaigns, initialCampaignId, loading, onInitialCampaignOpened, openCampaign]);
 
   const campaignPayload = (status: CampaignStatus = draft.status): CampaignDraft => ({
     ...draft,
@@ -356,14 +374,25 @@ export default function CreativeStudioPage() {
       const blob = await new Promise<Blob>((resolve, reject) => {
         canvas.toBlob((result) => result ? resolve(result) : reject(new Error("The creative could not be exported.")), "image/png");
       });
+      const safeName = (draft.name || project?.name || "thrayee-creative").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+      const fileName = `${safeName || "thrayee-creative"}${isMultiImage ? `-slide-${slide + 1}` : ""}.png`;
+      const saved = await saveCampaign();
+      const exportResult = await api.saveCampaignExport(
+        saved.id,
+        new File([blob], fileName, { type: "image/png" }),
+        isMultiImage ? `slide-${slide + 1}` : "main",
+        () => undefined,
+      );
+      const exportedCampaign = { ...saved, status: "exported" as const };
+      setDraft((current) => ({ ...current, status: "exported" }));
+      setCampaigns((current) => [exportedCampaign, ...current.filter((item) => item.id !== saved.id)]);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
-      const safeName = (draft.name || project?.name || "thrayee-creative").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
       anchor.href = url;
-      anchor.download = `${safeName || "thrayee-creative"}${isMultiImage ? `-slide-${slide + 1}` : ""}.png`;
+      anchor.download = fileName;
       anchor.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      await saveCampaign("exported");
+      setMessage(`Creative version ${exportResult.versionNumber} saved for human review. Nothing has been published.`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Unable to export this creative.");
     } finally {

@@ -23,6 +23,12 @@ import type {
   VideoWorkerSubmission,
   VideoWorkerStatus,
 } from "./video-processing.js";
+import {
+  createAssetReview,
+  projectReviewWorkflowStatus,
+  setProjectWorkflowStatus,
+} from "./review-store.js";
+import { logActivity } from "./activity.js";
 
 const maxClipsPerProject = 30;
 const maxClipsPerRender = 8;
@@ -52,7 +58,7 @@ const videoJobSelect = `
   SELECT j.id, j.project_id AS projectId, p.name AS projectName, j.job_type AS type,
     j.status, j.progress, j.attempt_count AS attemptCount, j.error_message AS errorMessage,
     j.request_json AS requestJson, j.result_storage_key AS resultStorageKey, j.model_name AS modelName,
-    j.model_version AS modelVersion, j.review_status AS reviewStatus,
+    j.model_version AS modelVersion, j.review_status AS reviewStatus, j.workflow_key AS workflowKey,
     j.created_at AS createdAt, j.updated_at AS updatedAt, j.completed_at AS completedAt
   FROM video_jobs j JOIN projects p ON p.id = j.project_id
 `;
@@ -249,7 +255,36 @@ export function createVideoRouter({
       ownerId,
     );
     if (remote.status === "failed") appendLog(jobId, "error", remote.error ?? "The video worker failed this job.");
-    if (remote.status === "completed") appendLog(jobId, "info", "Video output is ready for human review.");
+    if (remote.status === "completed") {
+      appendLog(jobId, "info", "Video output is ready for human review.");
+      const current = getJobForOwner(jobId, ownerId);
+      if (current.resultStorageKey && !database.prepare("SELECT 1 FROM asset_reviews WHERE version_id = ?")
+        .get(jobId)) {
+        const type = String(current.type);
+        createAssetReview(database, {
+          projectId: String(current.projectId),
+          ownerId,
+          assetType: "video",
+          assetId: jobId,
+          versionId: jobId,
+          familyId: String(current.workflowKey),
+          storageKey: String(current.resultStorageKey),
+          filename: `thrayee-${type}-${jobId}.mp4`,
+          mimeType: "video/mp4",
+          metadata: {
+            jobType: type,
+            modelName: current.modelName ?? null,
+            modelVersion: current.modelVersion ?? null,
+          },
+          createdAt: String(current.completedAt ?? current.createdAt),
+        });
+        setProjectWorkflowStatus(database, String(current.projectId), "ready-for-review");
+        logActivity(database, ownerId, "video.processing.completed", "video-job", jobId, {
+          projectId: String(current.projectId),
+          jobType: type,
+        });
+      }
+    }
     return mapJob(getJobForOwner(jobId, ownerId));
   };
   const createJob = async (
@@ -263,13 +298,17 @@ export function createVideoRouter({
     const now = new Date().toISOString();
     const jobId = submission.id;
     const requestJson = JSON.stringify(submission);
+    const workflowKey = `video:${projectId}:${createHash("sha256").update(JSON.stringify({
+      type,
+      input: submission.input,
+    })).digest("hex")}`;
     database.transaction(() => {
       database.prepare(`
         INSERT INTO video_jobs (
           id, owner_id, project_id, job_type, status, progress, attempt_count,
-          request_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'queued', 0, 0, ?, ?, ?)
-      `).run(jobId, user.id, projectId, type, requestJson, now, now);
+          request_json, workflow_key, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'queued', 0, 0, ?, ?, ?, ?)
+      `).run(jobId, user.id, projectId, type, requestJson, workflowKey, now, now);
       for (const assetId of assetIds) {
         database.prepare("INSERT INTO video_job_assets (job_id, asset_id) VALUES (?, ?)")
           .run(jobId, assetId);
@@ -280,6 +319,11 @@ export function createVideoRouter({
           VALUES (?, ?, ?, ?)
         `).run(jobId, source.sourceType, source.mediaId, source.processingJobId);
       }
+      setProjectWorkflowStatus(database, projectId, "processing");
+      logActivity(database, user.id, "video.processing.requested", "video-job", jobId, {
+        projectId,
+        jobType: type,
+      });
     })();
     appendLog(jobId, "info", type === "render" ? "Render submitted by the user." : "Image-to-video generation submitted by the user.");
     if (!provider) {
@@ -403,6 +447,11 @@ export function createVideoRouter({
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
               `).run(item.id, projectId, kind, safeOriginalName(item.file.originalname), item.key, item.mimeType, item.file.size, item.sha256, now);
             }
+            setProjectWorkflowStatus(database, projectId, "uploaded");
+            logActivity(database, user.id, kind === "clip" ? "video.clips_uploaded" : "video.music_uploaded", "project", projectId, {
+              count: staged.length,
+              projectId,
+            });
           })();
         } catch (error) {
           await Promise.all(storedKeys.map((key) => storage.delete(key)));
@@ -622,15 +671,58 @@ export function createVideoRouter({
     appendLog(routeParam(request, "jobId"), "info", "Retry requested by the user.");
     response.json(await refreshJob(routeParam(request, "jobId"), user.id));
   });
+  router.post("/jobs/:jobId/regenerate", async (request, response) => {
+    const user = currentUser(response);
+    const previous = getJobForOwner(routeParam(request, "jobId"), user.id);
+    if (previous.status !== "completed" || !previous.resultStorageKey) {
+      throw new VideoApiError(409, "Only completed video outputs can be regenerated.");
+    }
+    const previousSubmission = JSON.parse(String(previous.requestJson)) as VideoWorkerSubmission;
+    const submission: VideoWorkerSubmission = {
+      ...previousSubmission,
+      id: randomUUID(),
+      outputKey: `${randomUUID()}.mp4`,
+    };
+    const assetIds = (database.prepare(`
+      SELECT asset_id AS assetId FROM video_job_assets WHERE job_id = ?
+    `).all(previous.id) as Array<{ assetId: string }>).map((asset) => asset.assetId);
+    const photoSources = database.prepare(`
+      SELECT source_type AS sourceType, media_id AS mediaId, processing_job_id AS processingJobId
+      FROM video_job_photo_sources WHERE job_id = ?
+    `).all(previous.id) as VideoPhotoSourceRef[];
+    response.status(202).json(await createJob(
+      user,
+      String(previous.projectId),
+      previous.type as VideoJob["type"],
+      submission,
+      assetIds,
+      photoSources,
+    ));
+  });
   router.patch("/jobs/:jobId/review", (request, response) => {
     const parsed = z.object({ status: z.enum(["approved", "rejected"]) }).strict().safeParse(request.body);
     if (!parsed.success) throw new VideoApiError(400, "Choose approved or rejected.");
     const user = currentUser(response);
     const row = getJobForOwner(routeParam(request, "jobId"), user.id);
     if (row.status !== "completed") throw new VideoApiError(409, "Only completed video outputs can be reviewed.");
-    database.prepare(`
-      UPDATE video_jobs SET review_status = ?, updated_at = ? WHERE id = ? AND owner_id = ?
-    `).run(parsed.data.status, new Date().toISOString(), routeParam(request, "jobId"), user.id);
+    const now = new Date().toISOString();
+    database.transaction(() => {
+      database.prepare(`
+        UPDATE video_jobs SET review_status = ?, updated_at = ? WHERE id = ? AND owner_id = ?
+      `).run(parsed.data.status, now, routeParam(request, "jobId"), user.id);
+      database.prepare(`
+        UPDATE asset_reviews SET status = ?, reviewed_at = ?, reviewed_by = ?, updated_at = ?
+        WHERE version_id = ? AND owner_id = ?
+      `).run(parsed.data.status, now, user.id, now, routeParam(request, "jobId"), user.id);
+      if (parsed.data.status === "rejected") {
+        setProjectWorkflowStatus(database, String(row.projectId), "changes-requested");
+      } else {
+        setProjectWorkflowStatus(database, String(row.projectId), projectReviewWorkflowStatus(database, String(row.projectId)));
+      }
+      logActivity(database, user.id, `video.review.${parsed.data.status}`, "video-job", routeParam(request, "jobId"), {
+        projectId: String(row.projectId),
+      });
+    })();
     appendLog(routeParam(request, "jobId"), "info", `Video output ${parsed.data.status} by a user.`);
     response.json(mapJob(getJobForOwner(routeParam(request, "jobId"), user.id)));
   });

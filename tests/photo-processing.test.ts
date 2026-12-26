@@ -103,10 +103,73 @@ test("runs analysis, reviewed-mask cleaning, asset delivery, and human approval"
   const processed = await client.get(cleaning.body.resultUrl);
   assert.equal(processed.status, 200);
   assert.deepEqual(processed.body, png);
+  const firstReview = (await client.get("/api/workflow/approvals")).body.items.find(
+    (item: { versionId: string }) => item.versionId === cleaning.body.id,
+  );
+  assert.equal(firstReview.assetType, "photo-processed");
+  assert.equal(firstReview.status, "pending");
+  assert.equal(firstReview.versionNumber, 1);
   const original = await client.get(`/api/media/${mediaId}/original`);
   assert.deepEqual(original.body, png);
 
   const approval = await client.patch(`/api/photo-jobs/${cleaning.body.id}/approval`).send({ status: "approved" });
   assert.equal(approval.status, 200);
   assert.equal(approval.body.approvalStatus, "approved");
+  assert.equal((await client.get(`/api/workflow/reviews/${firstReview.id}/history`)).body[0].status, "approved");
+
+  const regenerated = await client.post(`/api/photo-jobs/${cleaning.body.id}/regenerate`).send({}).expect(202);
+  const regeneratedJob = await client.get(`/api/photo-jobs/${regenerated.body.id}`).expect(200);
+  assert.equal(regeneratedJob.body.status, "completed");
+  const reviewQueue = await client.get("/api/workflow/approvals").expect(200);
+  const versions = reviewQueue.body.items.filter((item: { familyId: string }) =>
+    item.familyId === firstReview.familyId,
+  );
+  assert.deepEqual(versions.map((item: { versionNumber: number }) => item.versionNumber).sort(), [1, 2]);
+  assert.equal(versions.find((item: { versionId: string }) => item.versionId === cleaning.body.id).isCurrent, false);
+  assert.equal((await client.get(`/api/workflow/reviews/${firstReview.id}/download`)).status, 409);
+  const regeneratedReview = versions.find((item: { versionId: string }) => item.versionId === regenerated.body.id);
+  assert.equal(regeneratedReview.status, "pending");
+  assert.equal(regeneratedReview.versionNumber, 2);
+
+  const secondApproval = await client.patch(`/api/workflow/reviews/${regeneratedReview.id}`)
+    .send({ status: "approved" }).expect(200);
+  assert.equal(secondApproval.body.status, "approved");
+  assert.equal((await client.get(`/api/photo-jobs/${regenerated.body.id}`)).body.approvalStatus, "approved");
+  const originalReview = (await client.get("/api/workflow/approvals")).body.items.find(
+    (item: { assetType: string; versionId: string }) => item.assetType === "photo-original" && item.versionId === mediaId,
+  );
+  assert.ok(originalReview);
+  await client.patch(`/api/workflow/reviews/${originalReview.id}`)
+    .send({ status: "approved" }).expect(200);
+  const packageNames = zipEntryNames(await getZip(`/api/workflow/projects/${project.body.id}/package`));
+  assert.ok(packageNames.includes("approved/before-after/original-before.png"));
+  assert.ok(packageNames.includes("approved/before-after/original-after.png"));
+  assert.deepEqual((await client.get(`/api/media/${mediaId}/original`)).body, png);
 });
+
+async function getZip(url: string): Promise<Buffer> {
+  const response = await client.get(url).buffer(true).parse((stream, callback) => {
+    const chunks: Buffer[] = [];
+    stream.on("data", (chunk: Buffer | Uint8Array) => chunks.push(Buffer.from(chunk)));
+    stream.on("end", () => callback(null, Buffer.concat(chunks)));
+    stream.on("error", callback);
+  });
+  return response.body as Buffer;
+}
+
+function zipEntryNames(buffer: Buffer): string[] {
+  const names: string[] = [];
+  let offset = 0;
+  while (offset + 46 <= buffer.length) {
+    if (buffer.readUInt32LE(offset) !== 0x02014b50) {
+      offset += 1;
+      continue;
+    }
+    const nameLength = buffer.readUInt16LE(offset + 28);
+    const extraLength = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    names.push(buffer.subarray(offset + 46, offset + 46 + nameLength).toString("utf8"));
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+  return names;
+}

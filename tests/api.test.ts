@@ -60,9 +60,11 @@ after(() => {
 });
 
 test("migrates schema versions and protects unauthenticated project routes", async () => {
-  assert.deepEqual(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all(), [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]);
+  assert.deepEqual(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all(), [
+    { version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 },
+  ]);
   const secondConnection = createDatabase(path.join(root, "studio.sqlite"));
-  assert.equal((secondConnection.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 5);
+  assert.equal((secondConnection.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 6);
   secondConnection.close();
   const unauthorized = await request(app).get("/api/projects");
   assert.equal(unauthorized.status, 401);
@@ -113,6 +115,7 @@ test("creates, edits, searches, filters, archives and restores projects", async 
   assert.equal(created.status, 201);
   assert.equal(created.body.clientName, "");
   assert.equal(created.body.category, "terrace-gardens");
+  assert.equal(created.body.workflowStatus, "draft");
   const otherProjectId = created.body.id as string;
   completedProjectId = otherProjectId;
 
@@ -149,6 +152,7 @@ test("accepts multiple verified images and returns dimensions with unchanged ori
   assert.equal(uploaded.body[0].originalName, "garden.png");
   assert.equal(uploaded.body[0].sha256, createHash("sha256").update(png).digest("hex"));
   assert.equal(uploaded.body[0].uploadStatus, "stored");
+  assert.equal((await client.get(`/api/projects/${projectId}`)).body.workflowStatus, "uploaded");
   mediaIds = uploaded.body.map((item: { id: string }) => item.id);
 
   const original = await client.get(`/api/media/${mediaIds[0]}/original`);
@@ -163,6 +167,9 @@ test("accepts multiple verified images and returns dimensions with unchanged ori
   assert.equal(mediaList.body.every((item: { width: number; height: number }) => item.width === 1 && item.height === 1), true);
   assert.equal(mediaList.body.every((item: { uploadStatus: string }) => item.uploadStatus === "stored"), true);
   assert.equal((await client.get("/api/media")).body.length, 2);
+  const activity = await client.get(`/api/workflow/projects/${projectId}/activity`);
+  assert.equal(activity.status, 200);
+  assert.ok(activity.body.some((event: { eventType: string }) => event.eventType === "media.uploaded"));
 
   await client.post(`/api/projects/${projectId}/archive`).send({ archived: true }).expect(200);
   assert.equal((await client.get(`/api/media/${mediaIds[0]}/original`)).status, 200);
@@ -296,7 +303,7 @@ test("returns owner-scoped dashboard metrics", async () => {
   assert.equal(response.body.activeProjects, 1);
   assert.equal(response.body.uploadedPhotos, 1);
   assert.equal(response.body.processingJobs, 1);
-  assert.equal(response.body.pendingApprovals, 1);
+  assert.equal(response.body.pendingApprovals, 2);
   assert.equal(response.body.completedProjects, 1);
   assert.equal(response.body.recentProjects.length, 2);
 });

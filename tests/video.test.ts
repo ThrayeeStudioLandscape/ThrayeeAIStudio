@@ -158,8 +158,14 @@ test("validates project-scoped timelines, submits render jobs, polls results, an
   assert.equal(ready.body.status, "completed");
   const downloaded = await client.get(ready.body.resultUrl).expect(200);
   assert.deepEqual(downloaded.body, mp4);
+  const outputReview = (await client.get("/api/workflow/approvals")).body.items.find(
+    (item: { versionId: string }) => item.versionId === created.body.id,
+  );
+  assert.equal(outputReview.assetType, "video");
+  assert.equal(outputReview.status, "pending");
   const reviewed = await client.patch(`/api/video/jobs/${created.body.id}/review`).send({ status: "approved" });
   assert.equal(reviewed.body.reviewStatus, "approved");
+  assert.equal((await client.get(`/api/workflow/reviews/${outputReview.id}/history`)).body[0].status, "approved");
 
   const failedJob = await client.post(`/api/video/projects/${projectId}/jobs/render`)
     .send(renderSettings([{ assetId: clipId, sourceType: "video", startSeconds: 0, endSeconds: 3 }]))
@@ -172,9 +178,13 @@ test("validates project-scoped timelines, submits render jobs, polls results, an
     error: "Worker failure.",
   });
   assert.equal((await client.get(`/api/video/jobs/${failedJob.body.id}`)).body.status, "failed");
+  const failedQueue = await client.get("/api/workflow/approvals");
+  assert.equal(failedQueue.body.failures.some((failure: { id: string }) => failure.id === failedJob.body.id), true);
   const retried = await client.post(`/api/video/jobs/${failedJob.body.id}/retry`).send({});
   assert.equal(retried.status, 200);
   assert.equal(retried.body.status, "queued");
+  const retriedQueue = await client.get("/api/workflow/approvals");
+  assert.equal(retriedQueue.body.failures.some((failure: { id: string }) => failure.id === failedJob.body.id), false);
 
   await client.post(`/api/projects/${projectId}/archive`).send({ archived: true }).expect(200);
   assert.equal((await client.get(`/api/video/projects/${projectId}/assets`)).body.length, 1);

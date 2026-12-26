@@ -1,4 +1,4 @@
-import type { ProjectCategory, ProjectStatus } from "../server/types";
+import type { ProjectCategory, ProjectStatus, ProjectWorkflowStatus } from "../server/types";
 
 export const projectCategories: Array<{ value: ProjectCategory; label: string }> = [
   { value: "residential-landscaping", label: "Residential landscaping" },
@@ -19,3 +19,16 @@ export const projectStatuses: Array<{ value: ProjectStatus; label: string }> = [
 
 export const categoryLabel = (category: ProjectCategory) =>
   projectCategories.find((item) => item.value === category)?.label ?? "Other";
+
+const workflowStatusLabels: Record<ProjectWorkflowStatus, string> = {
+  draft: "Draft",
+  uploaded: "Uploaded",
+  processing: "Processing",
+  "ready-for-review": "Ready for review",
+  "changes-requested": "Changes requested",
+  approved: "Approved",
+  exported: "Exported",
+  published: "Published",
+};
+
+export const workflowStatusLabel = (status: ProjectWorkflowStatus) => workflowStatusLabels[status];

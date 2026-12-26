@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Check,
+  Clock3,
   ImagePlus,
   LoaderCircle,
   MapPin,
@@ -14,8 +15,8 @@ import {
   X,
 } from "lucide-react";
 import { api, originalUrl } from "../api";
-import type { MediaItem, Project } from "../../server/types";
-import { categoryLabel } from "../project-options";
+import type { MediaItem, Project, ProjectActivity } from "../../server/types";
+import { categoryLabel, workflowStatusLabel } from "../project-options";
 
 interface ProjectWorkspacePageProps {
   project: Project;
@@ -29,6 +30,8 @@ const maxPhotos = 30;
 
 export default function ProjectWorkspacePage({ project, onProjectChange, onEdit, onBack }: ProjectWorkspacePageProps) {
   const [media, setMedia] = useState<MediaItem[]>([]);
+  const [activity, setActivity] = useState<ProjectActivity[]>([]);
+  const [activityLoading, setActivityLoading] = useState(true);
   const [uploads, setUploads] = useState<Array<{
     id: string;
     file: File;
@@ -55,6 +58,17 @@ export default function ProjectWorkspacePage({ project, onProjectChange, onEdit,
   }, [project.id]);
 
   useEffect(() => { void loadMedia(); }, [loadMedia]);
+
+  useEffect(() => {
+    let active = true;
+    api.getProjectActivity(project.id)
+      .then((items) => { if (active) setActivity(items); })
+      .catch((reason: unknown) => {
+        if (active) setError(reason instanceof Error ? reason.message : "Unable to load project activity.");
+      })
+      .finally(() => { if (active) setActivityLoading(false); });
+    return () => { active = false; };
+  }, [project.id]);
 
   const selectFiles = (files: FileList | null) => {
     if (!files) return;
@@ -188,6 +202,7 @@ export default function ProjectWorkspacePage({ project, onProjectChange, onEdit,
           <div className="detail-meta">
             <span><MapPin size={14} />{project.location}</span>
             <span className={`status-chip status-${project.status}`}>{project.status === "in-progress" ? "In progress" : project.status === "completed" ? "Completed" : "Planning"}</span>
+            <span className={`workflow-chip workflow-${project.workflowStatus}`}>Workflow: {workflowStatusLabel(project.workflowStatus)}</span>
             {project.clientName && <span>Client: {project.clientName}</span>}
             <span>Created {new Date(project.createdAt).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })}</span>
           </div>
@@ -266,8 +281,44 @@ export default function ProjectWorkspacePage({ project, onProjectChange, onEdit,
         </div>
       )}
       <div className="immutable-note"><span className="note-mark"><ShieldCheck size={13} /></span><span>Original files stay private and unchanged. Deletion is available only before any processing job is created.</span></div>
+      <section className="project-activity" aria-labelledby="project-activity-title">
+        <div className="project-activity-heading">
+          <div><span className="eyebrow"><Clock3 size={12} /> PROJECT HISTORY</span><h2 id="project-activity-title">Activity timeline</h2></div>
+          <span>{activity.length} events</span>
+        </div>
+        {activityLoading ? <div className="activity-empty">Loading project history…</div> : activity.length ? (
+          <ol className="activity-list">
+            {activity.map((entry) => (
+              <li key={entry.id}>
+                <span className="activity-dot" />
+                <div>
+                  <strong>{activityLabel(entry.eventType)}</strong>
+                  <p>{activitySummary(entry)}</p>
+                  <small>{entry.actorName} · {new Date(entry.createdAt).toLocaleString("en-IN")}</small>
+                </div>
+              </li>
+            ))}
+          </ol>
+        ) : <div className="activity-empty">No activity recorded yet.</div>}
+      </section>
     </section>
   );
+}
+
+function activityLabel(eventType: string): string {
+  return eventType.split(".").map((part) => part.replace(/[-_]/g, " ")).join(" · ");
+}
+
+function activitySummary(entry: ProjectActivity): string {
+  const count = typeof entry.details.count === "number" ? entry.details.count : null;
+  const status = typeof entry.details.status === "string" ? entry.details.status : null;
+  const stage = typeof entry.details.stage === "string" ? entry.details.stage : null;
+  const assetType = typeof entry.details.assetType === "string" ? entry.details.assetType : null;
+  if (count !== null) return `${count} ${count === 1 ? "item" : "items"}`;
+  if (assetType) return assetType.replace(/-/g, " ");
+  if (stage) return `${stage} processing`;
+  if (status) return status.replace(/_/g, " ");
+  return "Project workflow event";
 }
 
 function SelectedImage({
