@@ -1,8 +1,11 @@
 node_modules/
 dist/
 dist-server/
+dist-gpu/
 data/
 storage/
+gpu-data/
+gpu-storage/
 .env
 *.sqlite
 *.sqlite-shm

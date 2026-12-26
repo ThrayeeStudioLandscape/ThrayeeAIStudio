@@ -2,7 +2,7 @@ import express, { type ErrorRequestHandler, type Request, type RequestHandler, t
 import Database from "better-sqlite3";
 import { rateLimit } from "express-rate-limit";
 import multer from "multer";
-import { fileTypeFromFile } from "file-type";
+import { fileTypeFromBuffer, fileTypeFromFile } from "file-type";
 import { imageSize } from "image-size";
 import {
   createHash,
@@ -12,17 +12,67 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import { createReadStream, mkdirSync } from "node:fs";
-import { readFile, unlink } from "node:fs/promises";
+import { readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { Readable } from "node:stream";
 import { z } from "zod";
-import type { AuthUser, DashboardMetrics, MediaItem, Project, ProjectCategory, ProjectStatus } from "./types.js";
+import type {
+  AuthUser,
+  DashboardMetrics,
+  MaskStroke,
+  MediaItem,
+  PhotoApprovalStatus,
+  PhotoEnhancementSettings,
+  PhotoProcessingJob,
+  ProcessingJobLog,
+  Project,
+  ProjectCategory,
+  ProjectStatus,
+} from "./types.js";
 import { createLocalStorageAdapter, type StorageAdapter } from "./storage.js";
+import {
+  createPhotoProcessingProviderFromEnv,
+  type PhotoProcessingProvider,
+  type PhotoProcessorRequest,
+} from "./photo-processing.js";
 
 const sessionCookieName = "thrayee_session";
 const sessionLifetimeMs = 7 * 24 * 60 * 60 * 1000;
 const passwordCost = 16_384;
 const maxImagesPerProject = 30;
 const maxImagePixels = 150_000_000;
+const maxProcessingAssetBytes = 50 * 1024 * 1024;
+const defaultPhotoSettings: PhotoEnhancementSettings = {
+  exposure: 0,
+  contrast: 0,
+  whiteBalance: 0,
+  sharpness: 0.25,
+  noiseReduction: 0.15,
+  resolutionScale: 1,
+  naturalColor: 0.2,
+};
+const photoSettingsSchema = z.object({
+  exposure: z.number().min(-1).max(1).default(0),
+  contrast: z.number().min(-1).max(1).default(0),
+  whiteBalance: z.number().min(-1).max(1).default(0),
+  sharpness: z.number().min(0).max(1).default(0.25),
+  noiseReduction: z.number().min(0).max(1).default(0.15),
+  resolutionScale: z.union([z.literal(1), z.literal(2)]).default(1),
+  naturalColor: z.number().min(0).max(1).default(0.2),
+});
+const maskStrokeSchema = z.object({
+  mode: z.enum(["include", "protect"]),
+  points: z.array(z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1) })).min(1).max(300),
+  width: z.number().min(0.002).max(0.25),
+});
+const photoJobInput = z.object({
+  mediaId: z.string().uuid(),
+  stage: z.enum(["analysis", "cleaning"]),
+  parentJobId: z.string().uuid().optional(),
+  settings: photoSettingsSchema.default(defaultPhotoSettings),
+  maskEdits: z.array(maskStrokeSchema).max(100).default([]),
+});
+const photoApprovalInput = z.object({ status: z.enum(["approved", "rejected"]) });
 
 const categories = [
   "residential-landscaping",
@@ -92,6 +142,7 @@ export interface AppOptions {
   setupToken?: string;
   secureCookies?: boolean;
   storage?: StorageAdapter;
+  photoProcessor?: PhotoProcessingProvider;
 }
 
 interface SessionRow {
@@ -182,6 +233,52 @@ async function removeIfPresent(filePath: string): Promise<void> {
   }
 }
 
+async function streamToBuffer(stream: Readable): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
+function logProcessingJob(
+  database: Database.Database,
+  jobId: string,
+  level: ProcessingJobLog["level"],
+  message: string,
+): void {
+  database.prepare(`
+    INSERT INTO processing_job_logs (id, job_id, level, message, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(randomUUID(), jobId, level, message.slice(0, 1000), new Date().toISOString());
+}
+
+function mapPhotoJob(row: Record<string, unknown>): PhotoProcessingJob {
+  const id = String(row.id);
+  const readAssetUrl = (key: unknown, role: string) => key
+    ? `/api/photo-jobs/${id}/assets/${role}`
+    : null;
+  return {
+    id,
+    projectId: String(row.projectId),
+    mediaId: String(row.mediaId),
+    parentJobId: row.parentJobId ? String(row.parentJobId) : null,
+    stage: row.stage as PhotoProcessingJob["stage"],
+    status: row.status as PhotoProcessingJob["status"],
+    attemptCount: Number(row.attemptCount),
+    errorMessage: row.errorMessage ? String(row.errorMessage) : null,
+    settings: JSON.parse(String(row.settingsJson)) as PhotoEnhancementSettings,
+    maskEdits: JSON.parse(String(row.maskEditsJson)) as MaskStroke[],
+    modelName: row.modelName ? String(row.modelName) : null,
+    modelVersion: row.modelVersion ? String(row.modelVersion) : null,
+    analysisUrl: readAssetUrl(row.analysisStorageKey, "analysis"),
+    maskUrl: readAssetUrl(row.maskStorageKey, "mask"),
+    resultUrl: readAssetUrl(row.resultStorageKey, "processed"),
+    approvalStatus: row.approvalStatus as PhotoApprovalStatus,
+    createdAt: String(row.createdAt),
+    updatedAt: String(row.updatedAt),
+    completedAt: row.completedAt ? String(row.completedAt) : null,
+  };
+}
+
 function isUniqueConstraint(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "SQLITE_CONSTRAINT_UNIQUE";
 }
@@ -241,12 +338,14 @@ export function createApp({
   setupToken,
   secureCookies = process.env.NODE_ENV === "production",
   storage: configuredStorage,
+  photoProcessor: configuredPhotoProcessor,
 }: AppOptions) {
   const app = express();
   const storageDirectory = path.resolve(storagePath);
   const stagingDirectory = path.join(storageDirectory, ".staging");
   mkdirSync(stagingDirectory, { recursive: true });
   const storage = configuredStorage ?? createLocalStorageAdapter(storageDirectory);
+  const photoProcessor = configuredPhotoProcessor ?? createPhotoProcessingProviderFromEnv();
 
   app.disable("x-powered-by");
   app.use(express.json({ limit: "32kb" }));
@@ -356,6 +455,384 @@ export function createApp({
     } catch (error) {
       next(error);
     }
+  });
+
+  const photoJobSelect = `
+    SELECT j.id, j.project_id AS projectId, j.media_id AS mediaId,
+      j.parent_job_id AS parentJobId, j.stage, j.status, j.attempt_count AS attemptCount,
+      j.error_message AS errorMessage, j.settings_json AS settingsJson,
+      j.mask_edits_json AS maskEditsJson, j.model_name AS modelName,
+      j.model_version AS modelVersion, j.analysis_storage_key AS analysisStorageKey,
+      j.analysis_mime_type AS analysisMimeType, j.mask_storage_key AS maskStorageKey,
+      j.mask_mime_type AS maskMimeType, j.result_storage_key AS resultStorageKey,
+      j.result_mime_type AS resultMimeType,
+      j.approval_status AS approvalStatus, j.created_at AS createdAt,
+      j.updated_at AS updatedAt, j.completed_at AS completedAt,
+      j.provider_job_id AS providerJobId,
+      m.storage_key AS originalStorageKey, m.original_name AS originalName,
+      m.mime_type AS originalMimeType, m.width AS originalWidth, m.height AS originalHeight,
+      p.owner_id AS ownerId
+    FROM processing_jobs j
+    JOIN projects p ON p.id = j.project_id
+    JOIN media m ON m.id = j.media_id
+  `;
+  const photoJobForOwner = (jobId: string, ownerId: string) =>
+    database.prepare(`${photoJobSelect} WHERE j.id = ? AND p.owner_id = ?`)
+      .get(jobId, ownerId) as Record<string, unknown> | undefined;
+
+  const saveProcessingAsset = async (
+    role: "analysis" | "mask" | "processed",
+    asset: { mimeType: string; base64: string },
+    row: Record<string, unknown>,
+  ): Promise<{ key: string; mimeType: string }> => {
+    if (asset.base64.length > Math.ceil(maxProcessingAssetBytes * 4 / 3) + 8
+      || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(asset.base64)) {
+      throw new ApiError(502, `GPU service returned an invalid ${role} image.`);
+    }
+    const bytes = Buffer.from(asset.base64, "base64");
+    const detectedType = await fileTypeFromBuffer(bytes);
+    const extension = detectedType ? acceptedImageTypes.get(detectedType.mime) : undefined;
+    if (!detectedType || !extension || detectedType.mime !== asset.mimeType) {
+      throw new ApiError(502, `GPU service returned an unsupported ${role} image.`);
+    }
+    let dimensions: { width?: number; height?: number };
+    try {
+      dimensions = imageSize(bytes);
+    } catch {
+      throw new ApiError(502, `GPU service returned an unreadable ${role} image.`);
+    }
+    const width = Number(dimensions.width);
+    const height = Number(dimensions.height);
+    const sourceWidth = Number(row.originalWidth);
+    const sourceHeight = Number(row.originalHeight);
+    if (!width || !height || width * height > maxImagePixels) {
+      throw new ApiError(502, `GPU service ${role} image exceeds supported dimensions.`);
+    }
+    if (role === "mask" && (width !== sourceWidth || height !== sourceHeight)) {
+      throw new ApiError(502, "GPU service mask dimensions must match the original image exactly.");
+    }
+    if (role === "analysis" && Math.abs(width / height - sourceWidth / sourceHeight) > 0.01) {
+      throw new ApiError(502, "GPU service analysis image must preserve the original aspect ratio.");
+    }
+    if (role === "processed") {
+      const settings = JSON.parse(String(row.settingsJson)) as PhotoEnhancementSettings;
+      if (width !== sourceWidth * settings.resolutionScale || height !== sourceHeight * settings.resolutionScale) {
+        throw new ApiError(502, "GPU service output dimensions do not match the requested resolution.");
+      }
+    }
+    const key = `${randomUUID()}.${extension}`;
+    const tempPath = path.join(stagingDirectory, `${randomUUID()}.${extension}.result`);
+    try {
+      await writeFile(tempPath, bytes, { flag: "wx" });
+      await storage.putFile(tempPath, key);
+    } catch (error) {
+      await removeIfPresent(tempPath);
+      throw error;
+    }
+    return { key, mimeType: detectedType.mime };
+  };
+
+  const refreshPhotoJob = async (jobId: string, ownerId: string) => {
+    const row = photoJobForOwner(jobId, ownerId);
+    if (!row) throw new ApiError(404, "Photo processing job not found.");
+    const providerJobId = row.providerJobId ? String(row.providerJobId) : "";
+    if (!photoProcessor || !providerJobId || !["queued", "running"].includes(String(row.status))) {
+      return mapPhotoJob(row);
+    }
+    try {
+      const result = await photoProcessor.getStatus(providerJobId);
+      if (result.status === "failed") {
+        const message = result.error || "The GPU processor reported a failure.";
+        database.prepare(`
+          UPDATE processing_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
+        `).run(message, new Date().toISOString(), jobId);
+        logProcessingJob(database, jobId, "error", message);
+      } else if (result.status === "completed") {
+        const stage = String(row.stage);
+        const requiredAssets = stage === "analysis" ? ["analysis", "mask"] : ["mask", "processed"];
+        if (requiredAssets.some((role) => !result.assets[role as keyof typeof result.assets])) {
+          throw new ApiError(502, `GPU service completed without all required ${stage} images.`);
+        }
+        const savedKeys: string[] = [];
+        try {
+          const assetColumns: Record<string, string> = {
+            analysis: "analysis_storage_key",
+            mask: "mask_storage_key",
+            processed: "result_storage_key",
+          };
+          const mimeColumns: Record<string, string> = {
+            analysis: "analysis_mime_type",
+            mask: "mask_mime_type",
+            processed: "result_mime_type",
+          };
+          const assetsToStore: Array<{ role: keyof typeof assetColumns; key: string; mimeType: string }> = [];
+          for (const role of ["analysis", "mask", "processed"] as const) {
+            const asset = result.assets[role];
+            if (!asset) continue;
+            const saved = await saveProcessingAsset(role, asset, row);
+            savedKeys.push(saved.key);
+            assetsToStore.push({ role, key: saved.key, mimeType: saved.mimeType });
+          }
+          const now = new Date().toISOString();
+          database.transaction(() => {
+            for (const asset of assetsToStore) {
+              database.prepare(`UPDATE processing_jobs SET ${assetColumns[asset.role]} = ? WHERE id = ?`)
+                .run(asset.key, jobId);
+              database.prepare(`UPDATE processing_jobs SET ${mimeColumns[asset.role]} = ? WHERE id = ?`)
+                .run(asset.mimeType, jobId);
+            }
+            database.prepare(`
+              UPDATE processing_jobs
+              SET status = 'completed', error_message = NULL, model_name = ?, model_version = ?,
+                  completed_at = ?, updated_at = ?
+              WHERE id = ?
+            `).run(result.modelName ?? null, result.modelVersion ?? null, now, now, jobId);
+          })();
+          logProcessingJob(database, jobId, "info", `${stage === "analysis" ? "Analysis and mask" : "Cleaned image"} completed.`);
+        } catch (error) {
+          await Promise.all(savedKeys.map((key) => storage.delete(key)));
+          throw error;
+        }
+      } else {
+        database.prepare(`
+          UPDATE processing_jobs SET status = ?, updated_at = ? WHERE id = ?
+        `).run(result.status, new Date().toISOString(), jobId);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "The GPU processing service could not be reached.";
+      database.prepare(`
+        UPDATE processing_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
+      `).run(message, new Date().toISOString(), jobId);
+      logProcessingJob(database, jobId, "error", message);
+    }
+    const updated = photoJobForOwner(jobId, ownerId);
+    if (!updated) throw new ApiError(404, "Photo processing job not found.");
+    return mapPhotoJob(updated);
+  };
+
+  const sendPhotoJobToProcessor = async (jobId: string, ownerId: string) => {
+    const row = photoJobForOwner(jobId, ownerId);
+    if (!row) throw new ApiError(404, "Photo processing job not found.");
+    const now = new Date().toISOString();
+    if (!photoProcessor) {
+      const message = "GPU processing service is not configured. Set GPU_SERVICE_URL and GPU_SERVICE_TOKEN to enable photo cleaning.";
+      database.prepare(`
+        UPDATE processing_jobs
+        SET status = 'failed', error_message = ?, attempt_count = attempt_count + 1, updated_at = ?
+        WHERE id = ?
+      `).run(message, now, jobId);
+      logProcessingJob(database, jobId, "error", message);
+      return;
+    }
+    try {
+      const request: PhotoProcessorRequest = {
+        id: jobId,
+        stage: row.stage as PhotoProcessorRequest["stage"],
+        fileName: String(row.originalName),
+        mimeType: String(row.originalMimeType),
+        originalBase64: (await streamToBuffer(storage.openReadStream(String(row.originalStorageKey)))).toString("base64"),
+        settings: JSON.parse(String(row.settingsJson)) as PhotoEnhancementSettings,
+        maskEdits: JSON.parse(String(row.maskEditsJson)) as MaskStroke[],
+      };
+      if (request.stage === "cleaning" && row.parentJobId) {
+        const parent = photoJobForOwner(String(row.parentJobId), ownerId);
+        if (!parent?.maskStorageKey) throw new ApiError(409, "The analysis mask is no longer available. Run analysis again.");
+        request.maskBase64 = (await streamToBuffer(storage.openReadStream(String(parent.maskStorageKey)))).toString("base64");
+      }
+      const providerJobId = await photoProcessor.submit(request);
+      database.prepare(`
+        UPDATE processing_jobs
+        SET provider_job_id = ?, status = 'queued', error_message = NULL,
+            attempt_count = attempt_count + 1, updated_at = ?
+        WHERE id = ?
+      `).run(providerJobId, new Date().toISOString(), jobId);
+      logProcessingJob(database, jobId, "info", `${request.stage === "analysis" ? "Analysis" : "Cleaning"} submitted to GPU queue.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unable to submit the photo to the GPU service.";
+      database.prepare(`
+        UPDATE processing_jobs
+        SET status = 'failed', error_message = ?, attempt_count = attempt_count + 1, updated_at = ?
+        WHERE id = ?
+      `).run(message, new Date().toISOString(), jobId);
+      logProcessingJob(database, jobId, "error", message);
+    }
+  };
+
+  app.get("/api/photo-processing/status", requireAuth, (_request, response) => {
+    response.json({
+      configured: Boolean(photoProcessor),
+      message: photoProcessor
+        ? "GPU processing service is configured."
+        : "GPU processing service is not configured. Photo analysis and cleaning are unavailable.",
+    });
+  });
+
+  app.get("/api/projects/:projectId/photo-jobs", requireAuth, (request, response) => {
+    const user = currentUser(response);
+    const projectId = routeParam(request, "projectId");
+    const project = database.prepare("SELECT 1 FROM projects WHERE id = ? AND owner_id = ?")
+      .get(projectId, user.id);
+    if (!project) throw new ApiError(404, "Project not found.");
+    const rows = database.prepare(`${photoJobSelect}
+      WHERE j.project_id = ? AND p.owner_id = ? ORDER BY j.created_at DESC LIMIT 50`)
+      .all(projectId, user.id) as Record<string, unknown>[];
+    response.json(rows.map(mapPhotoJob));
+  });
+
+  app.post("/api/projects/:projectId/photo-jobs", requireAuth, async (request, response) => {
+    const parsed = photoJobInput.safeParse(request.body);
+    if (!parsed.success) throw new ApiError(400, "Choose a project image and valid processing settings.");
+    const user = currentUser(response);
+    const projectId = routeParam(request, "projectId");
+    const project = database.prepare(`
+      SELECT id FROM projects WHERE id = ? AND owner_id = ? AND archived_at IS NULL
+    `).get(projectId, user.id);
+    if (!project) throw new ApiError(404, "Active project not found.");
+    const media = database.prepare(`
+      SELECT m.id, m.storage_key AS storageKey, m.original_name AS originalName,
+        m.mime_type AS mimeType, m.width, m.height
+      FROM media m JOIN projects p ON p.id = m.project_id
+      WHERE m.id = ? AND m.project_id = ? AND p.owner_id = ?
+    `).get(parsed.data.mediaId, projectId, user.id) as {
+      id: string; storageKey: string; originalName: string; mimeType: string; width: number | null; height: number | null;
+    } | undefined;
+    if (!media) throw new ApiError(404, "Project photo not found.");
+    if (!media.width || !media.height) throw new ApiError(409, "This photo has no validated dimensions and cannot be processed.");
+    let parentJobId: string | null = null;
+    if (parsed.data.stage === "cleaning") {
+      if (!parsed.data.parentJobId) throw new ApiError(400, "Review a completed analysis mask before cleaning.");
+      const parent = database.prepare(`
+        SELECT id FROM processing_jobs
+        WHERE id = ? AND project_id = ? AND media_id = ? AND stage = 'analysis'
+          AND status = 'completed' AND mask_storage_key IS NOT NULL
+      `).get(parsed.data.parentJobId, projectId, media.id) as { id: string } | undefined;
+      if (!parent) throw new ApiError(409, "A completed analysis mask for this photo is required before cleaning.");
+      parentJobId = parent.id;
+    } else if (parsed.data.parentJobId) {
+      throw new ApiError(400, "Analysis jobs cannot have a parent job.");
+    }
+
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    database.transaction(() => {
+      database.prepare(`
+        INSERT INTO processing_jobs (
+          id, project_id, media_id, job_type, status, attempt_count, created_at, updated_at,
+          stage, parent_job_id, settings_json, mask_edits_json, approval_status
+        ) VALUES (?, ?, ?, 'landscape_photo', 'queued', 0, ?, ?, ?, ?, ?, ?, 'pending')
+      `).run(
+        id, projectId, media.id, now, now, parsed.data.stage, parentJobId,
+        JSON.stringify(parsed.data.settings), JSON.stringify(parsed.data.maskEdits),
+      );
+      logProcessingJob(database, id, "info", `${parsed.data.stage === "analysis" ? "Analysis" : "Cleaning"} requested by the user.`);
+      logActivity(database, user.id, "photo-processing.requested", "processing-job", id, {
+        mediaId: media.id,
+        stage: parsed.data.stage,
+      });
+    })();
+    await sendPhotoJobToProcessor(id, user.id);
+    const row = photoJobForOwner(id, user.id);
+    if (!row) throw new ApiError(500, "The photo processing job could not be loaded.");
+    response.status(201).json(mapPhotoJob(row));
+  });
+
+  app.get("/api/photo-jobs/:jobId", requireAuth, async (request, response) => {
+    const user = currentUser(response);
+    response.json(await refreshPhotoJob(routeParam(request, "jobId"), user.id));
+  });
+
+  app.post("/api/photo-jobs/:jobId/retry", requireAuth, async (request, response) => {
+    const user = currentUser(response);
+    const jobId = routeParam(request, "jobId");
+    const row = photoJobForOwner(jobId, user.id);
+    if (!row) throw new ApiError(404, "Photo processing job not found.");
+    if (row.status !== "failed") throw new ApiError(409, "Only failed photo jobs can be retried.");
+    if (photoProcessor && row.providerJobId) {
+      try {
+        await photoProcessor.retry(String(row.providerJobId));
+        database.prepare(`
+          UPDATE processing_jobs
+          SET status = 'queued', error_message = NULL, attempt_count = attempt_count + 1, updated_at = ?
+          WHERE id = ?
+        `).run(new Date().toISOString(), jobId);
+        logProcessingJob(database, jobId, "info", "Retry requested by the user.");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "The GPU service could not retry this job.";
+        database.prepare(`
+          UPDATE processing_jobs SET error_message = ?, attempt_count = attempt_count + 1, updated_at = ? WHERE id = ?
+        `).run(message, new Date().toISOString(), jobId);
+        logProcessingJob(database, jobId, "error", message);
+      }
+    } else {
+      await sendPhotoJobToProcessor(jobId, user.id);
+    }
+    const updated = photoJobForOwner(jobId, user.id);
+    if (!updated) throw new ApiError(404, "Photo processing job not found.");
+    response.json(mapPhotoJob(updated));
+  });
+
+  app.patch("/api/photo-jobs/:jobId/approval", requireAuth, (request, response) => {
+    const parsed = photoApprovalInput.safeParse(request.body);
+    if (!parsed.success) throw new ApiError(400, "Choose approve or reject.");
+    const user = currentUser(response);
+    const row = photoJobForOwner(routeParam(request, "jobId"), user.id);
+    if (!row) throw new ApiError(404, "Photo processing job not found.");
+    if (row.stage !== "cleaning" || row.status !== "completed" || !row.resultStorageKey) {
+      throw new ApiError(409, "Only completed cleaned images can be approved or rejected.");
+    }
+    const decidedAt = new Date().toISOString();
+    database.prepare(`
+      UPDATE processing_jobs SET approval_status = ?, approved_at = ?, updated_at = ? WHERE id = ?
+    `).run(parsed.data.status, decidedAt, decidedAt, row.id);
+    logProcessingJob(database, String(row.id), "info", `Image ${parsed.data.status} by the user.`);
+    logActivity(database, user.id, `photo-processing.${parsed.data.status}`, "processing-job", String(row.id));
+    const updated = photoJobForOwner(String(row.id), user.id);
+    if (!updated) throw new ApiError(404, "Photo processing job not found.");
+    response.json(mapPhotoJob(updated));
+  });
+
+  app.get("/api/photo-jobs/:jobId/logs", requireAuth, (request, response) => {
+    const user = currentUser(response);
+    const row = photoJobForOwner(routeParam(request, "jobId"), user.id);
+    if (!row) throw new ApiError(404, "Photo processing job not found.");
+    const logs = database.prepare(`
+      SELECT l.id, l.level, l.message, l.created_at AS createdAt
+      FROM processing_job_logs l WHERE l.job_id = ? ORDER BY l.created_at
+    `).all(row.id) as ProcessingJobLog[];
+    response.json(logs);
+  });
+
+  app.get("/api/photo-jobs/:jobId/assets/:role", requireAuth, (request, response, next) => {
+    const user = currentUser(response);
+    const row = photoJobForOwner(routeParam(request, "jobId"), user.id);
+    if (!row) {
+      next(new ApiError(404, "Photo processing job not found."));
+      return;
+    }
+    const assetColumn: Record<string, string> = {
+      analysis: "analysisStorageKey",
+      mask: "maskStorageKey",
+      processed: "resultStorageKey",
+    };
+    const mimeColumn: Record<string, string> = {
+      analysis: "analysisMimeType",
+      mask: "maskMimeType",
+      processed: "resultMimeType",
+    };
+    const column = assetColumn[routeParam(request, "role")];
+    if (!column || !row[column]) {
+      next(new ApiError(404, "Photo processing asset not found."));
+      return;
+    }
+    response.set({
+      "Content-Type": String(row[mimeColumn[routeParam(request, "role")]]),
+      "Content-Disposition": "inline",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "private, no-store",
+    });
+    const stream = storage.openReadStream(String(row[column]));
+    stream.on("error", next);
+    stream.pipe(response);
   });
 
   app.get("/api/auth/setup/status", (_request, response) => {

@@ -1,4 +1,15 @@
-import type { AuthUser, DashboardMetrics, MediaItem, Project, ProjectCategory, ProjectStatus } from "../server/types";
+import type {
+  AuthUser,
+  DashboardMetrics,
+  MaskStroke,
+  MediaItem,
+  PhotoEnhancementSettings,
+  PhotoProcessingJob,
+  ProcessingJobLog,
+  Project,
+  ProjectCategory,
+  ProjectStatus,
+} from "../server/types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { credentials: "same-origin", ...init });
@@ -68,6 +79,20 @@ export const api = {
     request<{ ok: boolean; archived: boolean }>(`/api/projects/${id}/archive`, jsonPost({ archived })),
   listMedia: (projectId: string) => request<MediaItem[]>(`/api/projects/${projectId}/media`),
   listAllMedia: () => request<MediaItem[]>("/api/media"),
+  getPhotoProcessingStatus: () => request<{ configured: boolean; message: string }>("/api/photo-processing/status"),
+  listPhotoJobs: (projectId: string) => request<PhotoProcessingJob[]>(`/api/projects/${projectId}/photo-jobs`),
+  createPhotoJob: (projectId: string, values: {
+    mediaId: string;
+    stage: "analysis" | "cleaning";
+    parentJobId?: string;
+    settings: PhotoEnhancementSettings;
+    maskEdits: MaskStroke[];
+  }) => request<PhotoProcessingJob>(`/api/projects/${projectId}/photo-jobs`, jsonPost(values)),
+  getPhotoJob: (jobId: string) => request<PhotoProcessingJob>(`/api/photo-jobs/${jobId}`),
+  retryPhotoJob: (jobId: string) => request<PhotoProcessingJob>(`/api/photo-jobs/${jobId}/retry`, jsonPost({})),
+  decidePhotoJob: (jobId: string, status: "approved" | "rejected") =>
+    request<PhotoProcessingJob>(`/api/photo-jobs/${jobId}/approval`, { ...jsonPost({ status }), method: "PATCH" }),
+  getPhotoJobLogs: (jobId: string) => request<ProcessingJobLog[]>(`/api/photo-jobs/${jobId}/logs`),
   uploadMedia: async (projectId: string, file: File, onProgress: (progress: number) => void) => {
     const uploaded = await uploadFiles<MediaItem[]>(`/api/projects/${projectId}/media`, [file], onProgress);
     if (!uploaded[0]) throw new Error("The server did not confirm the uploaded image.");
@@ -118,3 +143,5 @@ function uploadFiles<T>(url: string, files: File[], onProgress: (progress: numbe
 }
 
 export const originalUrl = (mediaId: string) => `/api/media/${mediaId}/original`;
+export const photoJobAssetUrl = (jobId: string, role: "analysis" | "mask" | "processed") =>
+  `/api/photo-jobs/${jobId}/assets/${role}`;

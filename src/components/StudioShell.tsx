@@ -30,7 +30,7 @@ export type StudioSection =
 const navigation: Array<{ id: StudioSection; label: string; icon: typeof PanelsTopLeft; comingSoon?: boolean }> = [
   { id: "dashboard", label: "Dashboard", icon: PanelsTopLeft },
   { id: "projects", label: "Projects", icon: FolderKanban },
-  { id: "ai-photo", label: "AI Photo Studio", icon: Sparkles, comingSoon: true },
+  { id: "ai-photo", label: "AI Photo Studio", icon: Sparkles },
   { id: "creative", label: "Creative Studio", icon: Image, comingSoon: true },
   { id: "video", label: "Video Studio", icon: Clapperboard, comingSoon: true },
   { id: "approvals", label: "Approval Center", icon: Check, comingSoon: true },

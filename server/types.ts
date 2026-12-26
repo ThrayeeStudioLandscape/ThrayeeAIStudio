@@ -39,6 +39,55 @@ export interface MediaItem {
   isProcessing?: boolean;
 }
 
+export type PhotoJobStage = "analysis" | "cleaning";
+export type PhotoJobStatus = "queued" | "running" | "completed" | "failed";
+export type PhotoApprovalStatus = "pending" | "approved" | "rejected";
+
+export interface PhotoEnhancementSettings {
+  exposure: number;
+  contrast: number;
+  whiteBalance: number;
+  sharpness: number;
+  noiseReduction: number;
+  resolutionScale: 1 | 2;
+  naturalColor: number;
+}
+
+export interface MaskStroke {
+  mode: "include" | "protect";
+  points: Array<{ x: number; y: number }>;
+  width: number;
+}
+
+export interface PhotoProcessingJob {
+  id: string;
+  projectId: string;
+  mediaId: string;
+  parentJobId: string | null;
+  stage: PhotoJobStage;
+  status: PhotoJobStatus;
+  attemptCount: number;
+  errorMessage: string | null;
+  settings: PhotoEnhancementSettings;
+  maskEdits: MaskStroke[];
+  modelName: string | null;
+  modelVersion: string | null;
+  analysisUrl: string | null;
+  maskUrl: string | null;
+  resultUrl: string | null;
+  approvalStatus: PhotoApprovalStatus;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface ProcessingJobLog {
+  id: string;
+  level: "info" | "warning" | "error";
+  message: string;
+  createdAt: string;
+}
+
 export interface AuthUser {
   id: string;
   email: string;

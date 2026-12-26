@@ -60,9 +60,9 @@ after(() => {
 });
 
 test("migrates schema versions and protects unauthenticated project routes", async () => {
-  assert.deepEqual(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all(), [{ version: 1 }, { version: 2 }]);
+  assert.deepEqual(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all(), [{ version: 1 }, { version: 2 }, { version: 3 }]);
   const secondConnection = createDatabase(path.join(root, "studio.sqlite"));
-  assert.equal((secondConnection.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 2);
+  assert.equal((secondConnection.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 3);
   secondConnection.close();
   const unauthorized = await request(app).get("/api/projects");
   assert.equal(unauthorized.status, 401);
@@ -169,6 +169,48 @@ test("accepts multiple verified images and returns dimensions with unchanged ori
   await client.post(`/api/projects/${projectId}/archive`).send({ archived: false }).expect(200);
 });
 
+test("records an honest unavailable state and requires a completed reviewed analysis mask", async () => {
+  const status = await client.get("/api/photo-processing/status");
+  assert.deepEqual(status.body, {
+    configured: false,
+    message: "GPU processing service is not configured. Photo analysis and cleaning are unavailable.",
+  });
+  assert.equal((await request(app).get(`/api/projects/${projectId}/photo-jobs`)).status, 401);
+
+  const analysis = await client.post(`/api/projects/${projectId}/photo-jobs`).send({
+    mediaId: mediaIds[0],
+    stage: "analysis",
+    settings: { exposure: 0, contrast: 0, whiteBalance: 0, sharpness: 0.25, noiseReduction: 0.15, resolutionScale: 1, naturalColor: 0.2 },
+    maskEdits: [],
+  });
+  assert.equal(analysis.status, 201);
+  assert.equal(analysis.body.stage, "analysis");
+  assert.equal(analysis.body.status, "failed");
+  assert.match(analysis.body.errorMessage, /GPU processing service is not configured/);
+  assert.equal((await client.get(`/api/photo-jobs/${analysis.body.id}/logs`)).body.some((log: { level: string }) => log.level === "error"), true);
+
+  const retry = await client.post(`/api/photo-jobs/${analysis.body.id}/retry`).send({});
+  assert.equal(retry.status, 200);
+  assert.equal(retry.body.status, "failed");
+  assert.equal(retry.body.attemptCount, 2);
+
+  const missingParent = await client.post(`/api/projects/${projectId}/photo-jobs`).send({
+    mediaId: mediaIds[0],
+    stage: "cleaning",
+    settings: { exposure: 0, contrast: 0, whiteBalance: 0, sharpness: 0.25, noiseReduction: 0.15, resolutionScale: 1, naturalColor: 0.2 },
+    maskEdits: [],
+  });
+  assert.equal(missingParent.status, 400);
+  const incompleteAnalysis = await client.post(`/api/projects/${projectId}/photo-jobs`).send({
+    mediaId: mediaIds[0],
+    stage: "cleaning",
+    parentJobId: analysis.body.id,
+    settings: { exposure: 0, contrast: 0, whiteBalance: 0, sharpness: 0.25, noiseReduction: 0.15, resolutionScale: 1, naturalColor: 0.2 },
+    maskEdits: [],
+  });
+  assert.equal(incompleteAnalysis.status, 409);
+});
+
 test("enforces account ownership for project and original media access", async () => {
   const otherUserId = randomUUID();
   const now = new Date().toISOString();
@@ -187,6 +229,9 @@ test("enforces account ownership for project and original media access", async (
   assert.equal((await request(app).get(`/api/projects/${projectId}`).set("Cookie", cookie)).status, 404);
   assert.equal((await request(app).get(`/api/media/${mediaIds[0]}/original`).set("Cookie", cookie)).status, 404);
   assert.equal((await request(app).get(`/api/projects/${completedProjectId}/media`).set("Cookie", cookie)).status, 404);
+  const photoJob = database.prepare("SELECT id FROM processing_jobs WHERE stage = 'analysis' LIMIT 1").get() as { id: string };
+  assert.equal((await request(app).get(`/api/photo-jobs/${photoJob.id}/logs`).set("Cookie", cookie)).status, 404);
+  assert.equal((await request(app).get(`/api/photo-jobs/${photoJob.id}/assets/mask`).set("Cookie", cookie)).status, 404);
 });
 
 test("rejects duplicate, spoofed, oversized, and non-image uploads", async () => {
@@ -220,8 +265,8 @@ test("rejects duplicate, spoofed, oversized, and non-image uploads", async () =>
 
 test("refuses deletion after a processing job is created and permits pre-processing deletion", async () => {
   const media = await client.get(`/api/projects/${projectId}/media`);
-  const processingMediaId = media.body[0].id as string;
-  const removableMediaId = media.body[1].id as string;
+  const processingMediaId = mediaIds[0];
+  const removableMediaId = mediaIds[1];
   const processingItem = media.body.find((item: { id: string }) => item.id === processingMediaId);
   assert.ok(processingItem);
 
@@ -231,7 +276,7 @@ test("refuses deletion after a processing job is created and permits pre-process
   `).run(randomUUID(), projectId, processingMediaId, new Date().toISOString(), new Date().toISOString());
   const blocked = await client.delete(`/api/media/${processingMediaId}`);
   assert.equal(blocked.status, 409);
-  assert.equal(processingItem.isProcessing, false);
+  assert.equal(processingItem.isProcessing, true);
   assert.equal((await client.get(`/api/projects/${projectId}/media`)).body.find((item: { id: string }) => item.id === processingMediaId).isProcessing, true);
 
   const deleted = await client.delete(`/api/media/${removableMediaId}`);
