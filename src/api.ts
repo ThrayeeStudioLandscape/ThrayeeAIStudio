@@ -1,39 +1,117 @@
-import type { MediaItem, Project } from "../server/types";
+import type { AuthUser, DashboardMetrics, MediaItem, Project, ProjectCategory, ProjectStatus } from "../server/types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, init);
+  const response = await fetch(url, { credentials: "same-origin", ...init });
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { error?: string } | null;
-    throw new Error(body?.error || `Request failed (${response.status}).`);
+    throw new ApiRequestError(response.status, body?.error || `Request failed (${response.status}).`);
   }
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
-export const api = {
-  listProjects: () => request<Project[]>("/api/projects"),
-  createProject: (values: ProjectInput) => request<Project>("/api/projects", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(values),
-  }),
-  updateProject: (id: string, values: ProjectInput) => request<Project>(`/api/projects/${id}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(values),
-  }),
-  listMedia: (projectId: string) => request<MediaItem[]>(`/api/projects/${projectId}/media`),
-  uploadMedia: (projectId: string, file: File) => {
-    const body = new FormData();
-    body.append("file", file);
-    return request<MediaItem>(`/api/projects/${projectId}/media`, { method: "POST", body });
-  },
-};
+export class ApiRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "ApiRequestError";
+  }
+}
 
 export interface ProjectInput {
   name: string;
+  clientName: string;
   location: string;
-  status: Project["status"];
+  category: ProjectCategory;
+  status: ProjectStatus;
   description: string;
+}
+
+export interface ProjectFilters {
+  q?: string;
+  status?: ProjectStatus | "";
+  category?: ProjectCategory | "";
+  archived?: boolean;
+}
+
+export interface SetupStatus {
+  setupRequired: boolean;
+  setupEnabled: boolean;
+}
+
+export const api = {
+  getSetupStatus: () => request<SetupStatus>("/api/auth/setup/status"),
+  setup: (values: { setupToken: string; email: string; displayName: string; password: string }) =>
+    request<{ user: AuthUser }>("/api/auth/setup", jsonPost(values)),
+  login: (values: { email: string; password: string }) =>
+    request<{ user: AuthUser }>("/api/auth/login", jsonPost(values)),
+  getCurrentUser: () => request<{ user: AuthUser }>("/api/auth/me"),
+  logout: () => request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+  updateProfile: (values: { email: string; displayName: string }) =>
+    request<{ user: AuthUser }>("/api/auth/profile", { ...jsonPost(values), method: "PATCH" }),
+  changePassword: (values: { currentPassword: string; newPassword: string }) =>
+    request<{ ok: boolean }>("/api/auth/password", jsonPost(values)),
+  getDashboard: () => request<DashboardMetrics>("/api/dashboard"),
+  listProjects: (filters: ProjectFilters = {}) => {
+    const query = new URLSearchParams();
+    if (filters.q) query.set("q", filters.q);
+    if (filters.status) query.set("status", filters.status);
+    if (filters.category) query.set("category", filters.category);
+    if (filters.archived) query.set("archived", "true");
+    const suffix = query.size ? `?${query.toString()}` : "";
+    return request<Project[]>(`/api/projects${suffix}`);
+  },
+  getProject: (id: string) => request<Project>(`/api/projects/${id}`),
+  createProject: (values: ProjectInput) => request<Project>("/api/projects", jsonPost(values)),
+  updateProject: (id: string, values: Partial<ProjectInput> & { coverMediaId?: string | null }) =>
+    request<Project>(`/api/projects/${id}`, { ...jsonPost(values), method: "PATCH" }),
+  archiveProject: (id: string, archived: boolean) =>
+    request<{ ok: boolean; archived: boolean }>(`/api/projects/${id}/archive`, jsonPost({ archived })),
+  listMedia: (projectId: string) => request<MediaItem[]>(`/api/projects/${projectId}/media`),
+  listAllMedia: () => request<MediaItem[]>("/api/media"),
+  uploadMedia: (projectId: string, files: File[], onProgress: (progress: number) => void) =>
+    uploadFiles<MediaItem[]>(`/api/projects/${projectId}/media`, files, onProgress),
+  deleteMedia: (mediaId: string) => request<{ ok: boolean }>(`/api/media/${mediaId}`, { method: "DELETE" }),
+};
+
+function jsonPost(body: unknown): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+function uploadFiles<T>(url: string, files: File[], onProgress: (progress: number) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const body = new FormData();
+    for (const file of files) body.append("files", file);
+    xhr.open("POST", url);
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
+    };
+    xhr.onerror = () => reject(new Error("Upload connection failed. Check your connection and try again."));
+    xhr.onabort = () => reject(new Error("Upload was cancelled."));
+    xhr.onload = () => {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(xhr.responseText) as unknown;
+      } catch {
+        reject(new Error("The server returned an invalid upload response."));
+        return;
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const message = typeof payload === "object" && payload !== null && "error" in payload && typeof payload.error === "string"
+          ? payload.error
+          : "Upload failed.";
+        reject(new ApiRequestError(xhr.status, message));
+        return;
+      }
+      resolve(payload as T);
+    };
+    xhr.send(body);
+  });
 }
 
 export const originalUrl = (mediaId: string) => `/api/media/${mediaId}/original`;

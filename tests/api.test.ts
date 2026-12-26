@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -12,20 +12,46 @@ import { createDatabase } from "../server/db";
 const root = mkdtempSync(path.join(tmpdir(), "thrayee-studio-test-"));
 const storagePath = path.join(root, "originals");
 const database: Database.Database = createDatabase(path.join(root, "studio.sqlite"));
-const app = createApp({ database, storagePath, maxUploadBytes: 1024 * 1024 });
+const setupToken = "phase-one-test-secret-with-at-least-32-characters";
+const app = createApp({
+  database,
+  storagePath,
+  maxUploadBytes: 1024 * 1024,
+  setupToken,
+  secureCookies: false,
+});
+const client = request.agent(app);
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXioAAAAASUVORK5CYII=", "base64");
+const secondPng = Buffer.concat([png, Buffer.from([0x00])]);
 let projectId = "";
-let mediaId = "";
-const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0x00, 0x01, 0x02, 0x03]);
+let completedProjectId = "";
+let userId = "";
+let mediaIds: string[] = [];
 
-before(() => {
-  const response = request(app).post("/api/projects").send({
+before(async () => {
+  const firstRun = await request(app).get("/api/auth/setup/status");
+  assert.deepEqual(firstRun.body, { setupRequired: true, setupEnabled: true });
+
+  const setup = await client.post("/api/auth/setup").send({
+    setupToken,
+    email: "shruthi@thrayeestudio.in",
+    displayName: "Shruthi",
+    password: "GardenStudioPassword!2026",
+  });
+  assert.equal(setup.status, 201);
+  assert.equal(setup.body.user.email, "shruthi@thrayeestudio.in");
+  userId = setup.body.user.id as string;
+  assert.match(setup.headers["set-cookie"][0], /HttpOnly/);
+  assert.match(setup.headers["set-cookie"][0], /SameSite=Lax/);
+
+  const project = await client.post("/api/projects").send({
     name: "Courtyard Garden",
+    clientName: "Sample client",
     location: "Jubilee Hills, Hyderabad",
+    category: "courtyard-landscaping",
   });
-  return response.then(({ status, body }) => {
-    assert.equal(status, 201);
-    projectId = body.id as string;
-  });
+  assert.equal(project.status, 201);
+  projectId = project.body.id as string;
 });
 
 after(() => {
@@ -33,60 +59,223 @@ after(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-test("creates, lists, and updates a validated project", async () => {
-  const listed = await request(app).get("/api/projects");
-  assert.equal(listed.status, 200);
-  assert.equal(listed.body[0].name, "Courtyard Garden");
-  assert.equal(listed.body[0].location, "Jubilee Hills, Hyderabad");
+test("migrates schema versions and protects unauthenticated project routes", async () => {
+  assert.deepEqual(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all(), [{ version: 1 }, { version: 2 }]);
+  const secondConnection = createDatabase(path.join(root, "studio.sqlite"));
+  assert.equal((secondConnection.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 2);
+  secondConnection.close();
+  const unauthorized = await request(app).get("/api/projects");
+  assert.equal(unauthorized.status, 401);
+  assert.equal(unauthorized.body.error, "Sign in to continue.");
+  assert.equal((await request(app).get("/api/auth/setup/status")).body.setupRequired, false);
 
-  const invalid = await request(app).post("/api/projects").send({ name: "  " });
-  assert.equal(invalid.status, 400);
+  const wrongPassword = await request(app).post("/api/auth/login").send({
+    email: "shruthi@thrayeestudio.in",
+    password: "not-the-right-password",
+  });
+  assert.equal(wrongPassword.status, 401);
+  const repeatedSetup = await request(app).post("/api/auth/setup").send({
+    setupToken,
+    email: "other@example.com",
+    displayName: "Other",
+    password: "AnotherPassword!2026",
+  });
+  assert.equal(repeatedSetup.status, 409);
+  const csrf = await client.post("/api/projects").set("Origin", "https://not-thrayee.example").send({ name: "Cross-site" });
+  assert.equal(csrf.status, 403);
 
-  const updated = await request(app).patch(`/api/projects/${projectId}`).send({ status: "in-progress" });
+  const secondSession = request.agent(app);
+  const login = await secondSession.post("/api/auth/login").send({
+    email: "shruthi@thrayeestudio.in",
+    password: "GardenStudioPassword!2026",
+  });
+  assert.equal(login.status, 200);
+  assert.equal((await secondSession.get("/api/auth/me")).body.user.id, userId);
+  await secondSession.post("/api/auth/logout").expect(200);
+  assert.equal((await secondSession.get("/api/auth/me")).status, 401);
+});
+
+test("creates, edits, searches, filters, archives and restores projects", async () => {
+  const created = await client.post("/api/projects").send({
+    name: "Terrace garden",
+    location: "Banjara Hills, Hyderabad",
+    category: "terrace-gardens",
+    status: "planning",
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.clientName, "");
+  assert.equal(created.body.category, "terrace-gardens");
+  const otherProjectId = created.body.id as string;
+  completedProjectId = otherProjectId;
+
+  const updated = await client.patch(`/api/projects/${otherProjectId}`).send({
+    clientName: "Studio client",
+    status: "completed",
+  });
   assert.equal(updated.status, 200);
-  assert.equal(updated.body.status, "in-progress");
+  assert.equal(updated.body.clientName, "Studio client");
+  assert.equal(updated.body.status, "completed");
+  assert.equal((await client.get("/api/projects?q=Terrace")).body.length, 1);
+  const categoryFilter = await client.get("/api/projects?category=terrace-gardens");
+  assert.equal(categoryFilter.status, 200, JSON.stringify(categoryFilter.body));
+  assert.equal(categoryFilter.body[0]?.id, otherProjectId);
+
+  const archived = await client.post(`/api/projects/${otherProjectId}/archive`).send({ archived: true });
+  assert.equal(archived.body.archived, true);
+  assert.equal((await client.get("/api/projects")).body.some((item: { id: string }) => item.id === otherProjectId), false);
+  assert.equal((await client.get("/api/projects?archived=true")).body[0].archivedAt !== null, true);
+  await client.post(`/api/projects/${otherProjectId}/archive`).send({ archived: false }).expect(200);
+
+  const invalid = await client.post("/api/projects").send({ name: " " });
+  assert.equal(invalid.status, 400);
 });
 
-test("stores verified original bytes and serves them without modification", async () => {
-  const uploaded = await request(app)
-    .post(`/api/projects/${projectId}/media`)
-    .attach("file", jpeg, { filename: "../garden.jpg", contentType: "image/jpeg" });
+test("accepts multiple verified images and returns dimensions with unchanged originals", async () => {
+  const uploaded = await client.post(`/api/projects/${projectId}/media`)
+    .attach("files", png, { filename: "../garden.png", contentType: "image/png" })
+    .attach("files", secondPng, { filename: "path-light.png", contentType: "image/png" });
   assert.equal(uploaded.status, 201);
-  assert.equal(uploaded.body.originalName, "garden.jpg");
-  assert.equal(uploaded.body.mimeType, "image/jpeg");
-  assert.equal(uploaded.body.sha256, createHash("sha256").update(jpeg).digest("hex"));
-  mediaId = uploaded.body.id as string;
+  assert.equal(uploaded.body.length, 2);
+  assert.equal(uploaded.body[0].width, 1);
+  assert.equal(uploaded.body[0].height, 1);
+  assert.equal(uploaded.body[0].originalName, "garden.png");
+  assert.equal(uploaded.body[0].sha256, createHash("sha256").update(png).digest("hex"));
+  mediaIds = uploaded.body.map((item: { id: string }) => item.id);
 
-  const original = await request(app).get(`/api/media/${mediaId}/original`);
+  const original = await client.get(`/api/media/${mediaIds[0]}/original`);
   assert.equal(original.status, 200);
-  assert.deepEqual(original.body, jpeg);
+  assert.deepEqual(original.body, png);
+  const savedFiles = readdirSync(storagePath).filter((entry) => entry !== ".staging");
+  assert.equal(savedFiles.length, 2);
+  assert.ok(savedFiles.some((file) => readFileSync(path.join(storagePath, file)).equals(png)));
 
-  const files = readdirSync(storagePath).filter((entry) => entry !== ".staging");
-  assert.equal(files.length, 1);
-  assert.deepEqual(readFileSync(path.join(storagePath, files[0])), jpeg);
-  assert.equal((await request(app).get(`/api/projects/${projectId}/media`)).body.length, 1);
+  const mediaList = await client.get(`/api/projects/${projectId}/media`);
+  assert.equal(mediaList.body.length, 2);
+  assert.equal(mediaList.body.every((item: { width: number; height: number }) => item.width === 1 && item.height === 1), true);
+  assert.equal((await client.get("/api/media")).body.length, 2);
 });
 
-test("rejects content with a misleading image extension and leaves no stored original", async () => {
-  const fakeImage = Buffer.from("<script>alert(1)</script>");
-  const response = await request(app)
-    .post(`/api/projects/${projectId}/media`)
-    .attach("file", fakeImage, { filename: "not-an-image.jpg", contentType: "image/jpeg" });
-  assert.equal(response.status, 415);
+test("enforces account ownership for project and original media access", async () => {
+  const otherUserId = randomUUID();
+  const now = new Date().toISOString();
+  database.prepare(`
+    INSERT INTO users (id, email, display_name, password_hash, role, created_at, updated_at)
+    VALUES (?, 'another@example.com', 'Another User', 'unused-test-hash', 'member', ?, ?)
+  `).run(otherUserId, now, now);
+  const token = randomBytes(32).toString("base64url");
+  database.prepare(`
+    INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_used_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(createHash("sha256").update(token).digest("hex"), otherUserId, now, Date.now() + 60_000, Date.now());
+  const cookie = `thrayee_session=${token}`;
+
+  assert.deepEqual((await request(app).get("/api/projects").set("Cookie", cookie)).body, []);
+  assert.equal((await request(app).get(`/api/projects/${projectId}`).set("Cookie", cookie)).status, 404);
+  assert.equal((await request(app).get(`/api/media/${mediaIds[0]}/original`).set("Cookie", cookie)).status, 404);
+  assert.equal((await request(app).get(`/api/projects/${completedProjectId}/media`).set("Cookie", cookie)).status, 404);
+});
+
+test("rejects duplicate, spoofed, oversized, and non-image uploads", async () => {
+  const duplicate = await client.post(`/api/projects/${projectId}/media`)
+    .attach("files", png, { filename: "duplicate.png", contentType: "image/png" });
+  assert.equal(duplicate.status, 409);
+
+  const fakeImage = await client.post(`/api/projects/${projectId}/media`)
+    .attach("files", Buffer.from("<script>alert(1)</script>"), { filename: "not-an-image.png", contentType: "image/png" });
+  assert.equal(fakeImage.status, 415);
+
+  const wrongFormat = await client.post(`/api/projects/${projectId}/media`)
+    .attach("files", Buffer.from("GIF89a"), { filename: "animated.gif", contentType: "image/gif" });
+  assert.equal(wrongFormat.status, 415);
+
+  const tooLarge = await client.post(`/api/projects/${projectId}/media`)
+    .attach("files", Buffer.alloc(1024 * 1024 + 1), { filename: "large.png", contentType: "image/png" });
+  assert.equal(tooLarge.status, 413);
+  assert.equal((await client.get(`/api/projects/${projectId}/media`)).body.length, 2);
+
+  let maxPhotos = client.post(`/api/projects/${projectId}/media`);
+  for (let index = 0; index < 29; index += 1) {
+    maxPhotos = maxPhotos.attach("files", Buffer.concat([png, Buffer.from([index + 1])]), {
+      filename: `extra-${index}.png`,
+      contentType: "image/png",
+    });
+  }
+  assert.equal((await maxPhotos).status, 413);
+  assert.equal((await client.get(`/api/projects/${projectId}/media`)).body.length, 2);
+});
+
+test("refuses deletion after a processing job is created and permits pre-processing deletion", async () => {
+  const media = await client.get(`/api/projects/${projectId}/media`);
+  const processingMediaId = media.body[0].id as string;
+  const removableMediaId = media.body[1].id as string;
+  const processingItem = media.body.find((item: { id: string }) => item.id === processingMediaId);
+  assert.ok(processingItem);
+
+  database.prepare(`
+    INSERT INTO processing_jobs (id, project_id, media_id, job_type, status, created_at, updated_at)
+    VALUES (?, ?, ?, 'test', 'queued', ?, ?)
+  `).run(randomUUID(), projectId, processingMediaId, new Date().toISOString(), new Date().toISOString());
+  const blocked = await client.delete(`/api/media/${processingMediaId}`);
+  assert.equal(blocked.status, 409);
+  assert.equal(processingItem.isProcessing, false);
+  assert.equal((await client.get(`/api/projects/${projectId}/media`)).body.find((item: { id: string }) => item.id === processingMediaId).isProcessing, true);
+
+  const deleted = await client.delete(`/api/media/${removableMediaId}`);
+  assert.equal(deleted.status, 200);
+  assert.equal((await client.get(`/api/media/${removableMediaId}/original`)).status, 404);
+  assert.equal((await client.get(`/api/projects/${projectId}/media`)).body.length, 1);
   assert.equal(readdirSync(storagePath).filter((entry) => entry !== ".staging").length, 1);
 });
 
-test("enforces the configured upload size limit", async () => {
-  const response = await request(app)
-    .post(`/api/projects/${projectId}/media`)
-    .attach("file", Buffer.alloc(1024 * 1024 + 1), { filename: "large.jpg", contentType: "image/jpeg" });
-  assert.equal(response.status, 413);
-  assert.equal(readdirSync(storagePath).filter((entry) => entry !== ".staging").length, 1);
+test("returns owner-scoped dashboard metrics", async () => {
+  database.prepare(`
+    INSERT INTO approvals (id, project_id, status, created_at) VALUES (?, ?, 'pending', ?)
+  `).run(randomUUID(), projectId, new Date().toISOString());
+  const response = await client.get("/api/dashboard");
+  assert.equal(response.status, 200);
+  assert.equal(response.body.totalProjects, 2);
+  assert.equal(response.body.activeProjects, 1);
+  assert.equal(response.body.uploadedPhotos, 1);
+  assert.equal(response.body.processingJobs, 1);
+  assert.equal(response.body.pendingApprovals, 1);
+  assert.equal(response.body.completedProjects, 1);
+  assert.equal(response.body.recentProjects.length, 2);
 });
 
-test("rejects uploads for unknown projects", async () => {
-  const response = await request(app)
-    .post(`/api/projects/${randomUUID()}/media`)
-    .attach("file", jpeg, { filename: "garden.jpg", contentType: "image/jpeg" });
-  assert.equal(response.status, 404);
+test("updates account profile and password while retaining the current session", async () => {
+  const updated = await client.patch("/api/auth/profile").send({
+    email: "studio@example.com",
+    displayName: "Thrayee Studio",
+  });
+  assert.equal(updated.status, 200);
+  assert.equal((await client.get("/api/auth/me")).body.user.displayName, "Thrayee Studio");
+
+  const badCurrentPassword = await client.post("/api/auth/password").send({
+    currentPassword: "wrong-password",
+    newPassword: "NewSecureGardenPassword!2026",
+  });
+  assert.equal(badCurrentPassword.status, 401);
+  const changed = await client.post("/api/auth/password").send({
+    currentPassword: "GardenStudioPassword!2026",
+    newPassword: "NewSecureGardenPassword!2026",
+  });
+  assert.equal(changed.status, 200);
+  assert.equal((await client.get("/api/auth/me")).status, 200);
+  const oldLogin = await request(app).post("/api/auth/login").send({
+    email: "studio@example.com",
+    password: "GardenStudioPassword!2026",
+  });
+  assert.equal(oldLogin.status, 401);
+  const newLogin = await request(app).post("/api/auth/login").send({
+    email: "studio@example.com",
+    password: "NewSecureGardenPassword!2026",
+  });
+  assert.equal(newLogin.status, 200);
+});
+
+test("rejects project and media access without an authenticated session", async () => {
+  assert.equal((await request(app).get(`/api/projects/${projectId}`)).status, 401);
+  assert.equal((await request(app).get(`/api/media/${mediaIds[0]}/original`)).status, 401);
+  const unknown = await client.post(`/api/projects/${randomUUID()}/media`);
+  assert.equal(unknown.status, 404);
 });
