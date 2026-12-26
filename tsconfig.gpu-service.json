@@ -14,5 +14,5 @@
     "noFallthroughCasesInSwitch": true,
     "types": ["node"]
   },
-  "include": ["gpu-service/**/*.ts", "server/types.ts"]
+  "include": ["gpu-service/**/*.ts", "video-service/**/*.ts", "server/types.ts", "server/video-processing.ts"]
 }

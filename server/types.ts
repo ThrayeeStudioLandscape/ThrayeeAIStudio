@@ -203,3 +203,86 @@ export interface DashboardMetrics {
   completedProjects: number;
   recentProjects: Project[];
 }
+
+export type VideoAssetKind = "clip" | "music";
+export type VideoPreset = "instagram-reels" | "youtube-shorts" | "youtube-video" | "square";
+export type VideoJobType = "render" | "image-to-video";
+export type VideoJobStatus = "queued" | "running" | "completed" | "failed";
+export type VideoReviewStatus = "pending" | "approved" | "rejected";
+export type VideoMotion = "slow-reveal" | "gentle-pan" | "foliage-water";
+
+export interface VideoAsset {
+  id: string;
+  projectId: string;
+  kind: VideoAssetKind;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  createdAt: string;
+  fileUrl: string;
+}
+
+export interface VideoClipEdit {
+  assetId: string;
+  sourceType: "video" | "approved" | "original";
+  startSeconds: number;
+  endSeconds: number;
+}
+
+export interface VideoRenderSettings {
+  clips: VideoClipEdit[];
+  preset: VideoPreset;
+  transition: "cut" | "fade";
+  stabilize: boolean;
+  exposure: number;
+  contrast: number;
+  saturation: number;
+  musicAssetId: string | null;
+  musicVolume: number;
+  textOverlay: string;
+  textPosition: "top" | "center" | "bottom";
+  includeBrandLogo: boolean;
+  logoPosition: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+}
+
+export interface VideoGenerationSettings {
+  imageId: string;
+  sourceType: "approved" | "original";
+  prompt: string;
+  motion: VideoMotion;
+  durationSeconds: 3 | 4 | 5;
+  preset: VideoPreset;
+}
+
+export interface VideoJob {
+  id: string;
+  projectId: string;
+  projectName: string;
+  type: VideoJobType;
+  status: VideoJobStatus;
+  progress: number;
+  attemptCount: number;
+  errorMessage: string | null;
+  resultUrl: string | null;
+  modelName: string | null;
+  modelVersion: string | null;
+  reviewStatus: VideoReviewStatus;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface VideoJobLog {
+  id: string;
+  level: "info" | "warning" | "error";
+  message: string;
+  createdAt: string;
+}
+
+export interface VideoStudioCapabilities {
+  renderConfigured: boolean;
+  generationConfigured: boolean;
+  message: string;
+  generationModel: string | null;
+}

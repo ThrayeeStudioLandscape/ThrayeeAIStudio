@@ -60,9 +60,9 @@ after(() => {
 });
 
 test("migrates schema versions and protects unauthenticated project routes", async () => {
-  assert.deepEqual(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all(), [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
+  assert.deepEqual(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all(), [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]);
   const secondConnection = createDatabase(path.join(root, "studio.sqlite"));
-  assert.equal((secondConnection.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 4);
+  assert.equal((secondConnection.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 5);
   secondConnection.close();
   const unauthorized = await request(app).get("/api/projects");
   assert.equal(unauthorized.status, 401);

@@ -12,6 +12,7 @@ import MediaLibraryPage from "./pages/MediaLibraryPage";
 import ProjectWorkspacePage from "./pages/ProjectWorkspacePage";
 import ProjectsPage from "./pages/ProjectsPage";
 import SettingsPage from "./pages/SettingsPage";
+import VideoStudioPage from "./pages/VideoStudioPage";
 import type { AuthUser, Project } from "../server/types";
 
 function App() {
@@ -143,7 +144,8 @@ function App() {
     if (section === "settings") return <SettingsPage user={user} onUserUpdated={setUser} />;
     if (section === "ai-photo") return <AIPhotoStudioPage />;
     if (section === "creative") return <CreativeStudioPage />;
-    if (section === "video" || section === "approvals") {
+    if (section === "video") return <VideoStudioPage />;
+    if (section === "approvals") {
       return <ComingSoonPage section={section} onBack={() => setSection("dashboard")} />;
     }
     return <DashboardPage onOpenProject={openProject} onCreateProject={openCreateDialog} onViewProjects={() => setSection("projects")} />;

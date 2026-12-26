@@ -40,6 +40,11 @@ import {
   createTextGenerationProviderFromEnv,
   type TextGenerationProvider,
 } from "./creative.js";
+import {
+  createVideoProcessingProviderFromEnv,
+  type VideoProcessingProvider,
+} from "./video-processing.js";
+import { createVideoRouter } from "./video.js";
 
 const sessionCookieName = "thrayee_session";
 const sessionLifetimeMs = 7 * 24 * 60 * 60 * 1000;
@@ -144,11 +149,13 @@ export interface AppOptions {
   database: Database.Database;
   storagePath: string;
   maxUploadBytes: number;
+  maxVideoUploadBytes?: number;
   setupToken?: string;
   secureCookies?: boolean;
   storage?: StorageAdapter;
   photoProcessor?: PhotoProcessingProvider;
   textProvider?: TextGenerationProvider | null;
+  videoProcessor?: VideoProcessingProvider | null;
 }
 
 interface SessionRow {
@@ -341,11 +348,13 @@ export function createApp({
   database,
   storagePath,
   maxUploadBytes,
+  maxVideoUploadBytes = 250 * 1024 * 1024,
   setupToken,
   secureCookies = process.env.NODE_ENV === "production",
   storage: configuredStorage,
   photoProcessor: configuredPhotoProcessor,
   textProvider: configuredTextProvider,
+  videoProcessor: configuredVideoProcessor,
 }: AppOptions) {
   const app = express();
   const storageDirectory = path.resolve(storagePath);
@@ -356,6 +365,9 @@ export function createApp({
   const textProvider = configuredTextProvider === undefined
     ? createTextGenerationProviderFromEnv()
     : configuredTextProvider ?? undefined;
+  const videoProcessor = configuredVideoProcessor === undefined
+    ? createVideoProcessingProviderFromEnv()
+    : configuredVideoProcessor ?? undefined;
 
   app.disable("x-powered-by");
   app.use(express.json({ limit: "32kb" }));
@@ -1267,6 +1279,8 @@ export function createApp({
     if (!row) throw new ApiError(404, "Photo not found.");
     const job = database.prepare("SELECT 1 FROM processing_jobs WHERE media_id = ? LIMIT 1").get(row.id);
     if (job) throw new ApiError(409, "This photo is attached to a processing job and can no longer be deleted.");
+    const videoJob = database.prepare("SELECT 1 FROM video_job_photo_sources WHERE media_id = ? LIMIT 1").get(row.id);
+    if (videoJob) throw new ApiError(409, "This photo is attached to a video job and can no longer be deleted.");
 
     const stagedKey = `${randomUUID()}.deleted`;
     await storage.move(row.storageKey, stagedKey);
@@ -1274,6 +1288,9 @@ export function createApp({
       database.transaction(() => {
         if (database.prepare("SELECT 1 FROM processing_jobs WHERE media_id = ? LIMIT 1").get(row.id)) {
           throw new ApiError(409, "This photo is attached to a processing job and can no longer be deleted.");
+        }
+        if (database.prepare("SELECT 1 FROM video_job_photo_sources WHERE media_id = ? LIMIT 1").get(row.id)) {
+          throw new ApiError(409, "This photo is attached to a video job and can no longer be deleted.");
         }
         database.prepare("DELETE FROM media WHERE id = ?").run(row.id);
         database.prepare(`
@@ -1326,6 +1343,15 @@ export function createApp({
     requireAuth,
     currentUser,
     textProvider,
+  }));
+  app.use("/api/video", createVideoRouter({
+    database,
+    storage,
+    stagingDirectory,
+    maxUploadBytes: maxVideoUploadBytes,
+    requireAuth,
+    currentUser,
+    provider: videoProcessor,
   }));
 
   const errorHandler: ErrorRequestHandler = (error, _request, response, next) => {

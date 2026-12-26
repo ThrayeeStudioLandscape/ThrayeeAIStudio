@@ -19,6 +19,12 @@ import type {
   Project,
   ProjectCategory,
   ProjectStatus,
+  VideoAsset,
+  VideoGenerationSettings,
+  VideoJob,
+  VideoJobLog,
+  VideoRenderSettings,
+  VideoStudioCapabilities,
 } from "../server/types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -148,6 +154,22 @@ export const api = {
   }),
   generateCreativeText: (values: { projectId: string; kind: CreativeTextKind; instructions: string }) =>
     request<{ content: string }>("/api/creative/generate", jsonPost(values)),
+  getVideoCapabilities: () => request<VideoStudioCapabilities>("/api/video/status"),
+  listVideoAssets: (projectId: string) => request<VideoAsset[]>(`/api/video/projects/${projectId}/assets`),
+  uploadVideoClips: (projectId: string, files: File[], onProgress: (progress: number) => void) =>
+    uploadFiles<VideoAsset[]>(`/api/video/projects/${projectId}/clips`, files, onProgress),
+  uploadVideoMusic: (projectId: string, file: File, onProgress: (progress: number) => void) =>
+    uploadSingleFile<VideoAsset[]>(`/api/video/projects/${projectId}/music`, "file", file, onProgress),
+  createVideoRenderJob: (projectId: string, values: VideoRenderSettings) =>
+    request<VideoJob>(`/api/video/projects/${projectId}/jobs/render`, jsonPost(values)),
+  createImageToVideoJob: (projectId: string, values: VideoGenerationSettings) =>
+    request<VideoJob>(`/api/video/projects/${projectId}/jobs/image-to-video`, jsonPost(values)),
+  listVideoJobs: (projectId: string) => request<VideoJob[]>(`/api/video/projects/${projectId}/jobs`),
+  getVideoJob: (jobId: string) => request<VideoJob>(`/api/video/jobs/${jobId}`),
+  getVideoJobLogs: (jobId: string) => request<VideoJobLog[]>(`/api/video/jobs/${jobId}/logs`),
+  retryVideoJob: (jobId: string) => request<VideoJob>(`/api/video/jobs/${jobId}/retry`, jsonPost({})),
+  reviewVideoJob: (jobId: string, status: "approved" | "rejected") =>
+    request<VideoJob>(`/api/video/jobs/${jobId}/review`, { ...jsonPost({ status }), method: "PATCH" }),
   uploadMedia: async (projectId: string, file: File, onProgress: (progress: number) => void) => {
     const uploaded = await uploadFiles<MediaItem[]>(`/api/projects/${projectId}/media`, [file], onProgress);
     if (!uploaded[0]) throw new Error("The server did not confirm the uploaded image.");

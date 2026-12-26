@@ -26,6 +26,7 @@ function readNonNegativeInteger(name: string, fallback: number): number {
 
 const port = readInteger("PORT", 3001);
 const maxUploadBytes = readInteger("MAX_UPLOAD_BYTES", 25 * 1024 * 1024);
+const maxVideoUploadBytes = readInteger("MAX_VIDEO_UPLOAD_BYTES", 250 * 1024 * 1024);
 const isProduction = process.env.NODE_ENV === "production";
 const databasePath = process.env.DATABASE_PATH ?? "./data/studio.sqlite";
 const storagePath = process.env.STORAGE_PATH ?? "./storage";
@@ -52,6 +53,7 @@ const app = createApp({
   database,
   storagePath,
   maxUploadBytes,
+  maxVideoUploadBytes,
   setupToken,
 });
 app.set("trust proxy", trustProxyHops);
