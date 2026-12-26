@@ -67,6 +67,9 @@ test("migrates schema versions and protects unauthenticated project routes", asy
   const unauthorized = await request(app).get("/api/projects");
   assert.equal(unauthorized.status, 401);
   assert.equal(unauthorized.body.error, "Sign in to continue.");
+  const health = await request(app).get("/api/health");
+  assert.deepEqual(health.body, { status: "ok" });
+  assert.equal(health.headers["access-control-allow-origin"], undefined);
   assert.equal((await request(app).get("/api/auth/setup/status")).body.setupRequired, false);
 
   const wrongPassword = await request(app).post("/api/auth/login").send({
@@ -83,6 +86,11 @@ test("migrates schema versions and protects unauthenticated project routes", asy
   assert.equal(repeatedSetup.status, 409);
   const csrf = await client.post("/api/projects").set("Origin", "https://not-thrayee.example").send({ name: "Cross-site" });
   assert.equal(csrf.status, 403);
+  const forwardedHostSpoof = await client.post("/api/projects")
+    .set("Origin", "https://not-thrayee.example")
+    .set("X-Forwarded-Host", "not-thrayee.example")
+    .send({ name: "Forwarded host spoof" });
+  assert.equal(forwardedHostSpoof.status, 403);
 
   const secondSession = request.agent(app);
   const login = await secondSession.post("/api/auth/login").send({
@@ -140,6 +148,7 @@ test("accepts multiple verified images and returns dimensions with unchanged ori
   assert.equal(uploaded.body[0].height, 1);
   assert.equal(uploaded.body[0].originalName, "garden.png");
   assert.equal(uploaded.body[0].sha256, createHash("sha256").update(png).digest("hex"));
+  assert.equal(uploaded.body[0].uploadStatus, "stored");
   mediaIds = uploaded.body.map((item: { id: string }) => item.id);
 
   const original = await client.get(`/api/media/${mediaIds[0]}/original`);
@@ -152,7 +161,12 @@ test("accepts multiple verified images and returns dimensions with unchanged ori
   const mediaList = await client.get(`/api/projects/${projectId}/media`);
   assert.equal(mediaList.body.length, 2);
   assert.equal(mediaList.body.every((item: { width: number; height: number }) => item.width === 1 && item.height === 1), true);
+  assert.equal(mediaList.body.every((item: { uploadStatus: string }) => item.uploadStatus === "stored"), true);
   assert.equal((await client.get("/api/media")).body.length, 2);
+
+  await client.post(`/api/projects/${projectId}/archive`).send({ archived: true }).expect(200);
+  assert.equal((await client.get(`/api/media/${mediaIds[0]}/original`)).status, 200);
+  await client.post(`/api/projects/${projectId}/archive`).send({ archived: false }).expect(200);
 });
 
 test("enforces account ownership for project and original media access", async () => {

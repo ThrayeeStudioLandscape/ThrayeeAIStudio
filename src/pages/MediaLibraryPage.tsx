@@ -18,7 +18,7 @@ export default function MediaLibraryPage({ onOpenProject }: { onOpenProject: (pr
   return (
     <section aria-labelledby="media-library-title">
       <div className="page-heading">
-        <div><div className="eyebrow"><span className="eyebrow-dot" /> ORIGINALS ACROSS YOUR WORK</div><h1 id="media-library-title">Media library<span className="heading-period">.</span></h1><p className="page-subtitle">A quiet archive of the places you’ve shaped.</p></div>
+        <div><div className="eyebrow"><span className="eyebrow-dot" /> ORIGINALS ACROSS YOUR WORK</div><h1 id="media-library-title">Media library<span className="heading-period">.</span></h1><p className="page-subtitle">{loading ? "A quiet archive of the places you’ve shaped." : `${media.length} original ${media.length === 1 ? "photo" : "photos"} across your projects.`}</p></div>
       </div>
       {error && <div className="error-banner" role="alert">{error}</div>}
       {loading ? <div className="loading-state"><LoaderCircle className="spin" size={22} /> Gathering your photographs…</div> : media.length ? (
@@ -29,7 +29,7 @@ export default function MediaLibraryPage({ onOpenProject }: { onOpenProject: (pr
                 <img src={originalUrl(item.id)} alt={item.originalName} loading="lazy" /><span><ArrowUpRight size={15} /></span>
               </a>
               <button className="library-media-caption" onClick={() => onOpenProject(item.projectId)}>
-                <Image size={14} /><span><strong>{item.originalName}</strong><small>{item.projectName}</small></span><ArrowUpRight size={14} />
+                <Image size={14} /><span><strong>{item.originalName}</strong><small>{item.projectName}</small><small>{formatBytes(item.sizeBytes)} · {item.width && item.height ? `${item.width} × ${item.height}` : "Image"} · {item.uploadStatus === "stored" ? "Original stored" : "Unavailable"}</small></span><ArrowUpRight size={14} />
               </button>
             </article>
           ))}
@@ -39,4 +39,8 @@ export default function MediaLibraryPage({ onOpenProject }: { onOpenProject: (pr
       )}
     </section>
   );
+}
+
+function formatBytes(bytes: number): string {
+  return bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }

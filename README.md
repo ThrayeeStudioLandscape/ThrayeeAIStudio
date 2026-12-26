@@ -14,8 +14,9 @@ No Hostinger account, plan, reverse-proxy topology, or storage guarantees were p
 - Passwords use salted scrypt hashes. Session IDs are random, held in `HttpOnly; SameSite=Lax` cookies, stored as hashes in SQLite, expire after seven days, and are revoked on sign-out or password change.
 - Login and setup endpoints have per-process rate limits. Authenticated mutations validate their browser origin.
 - Create, edit, search, filter, archive, and restore landscape projects. Project details include optional client name, Hyderabad-default location, all requested categories, description, status, timestamps, and a selectable cover photo.
-- Upload photo batches to a project, up to 30 total photos per project. JPEG, PNG, and WebP are accepted; the default per-image limit is 25 MB (`MAX_UPLOAD_BYTES`). Batches are validated before storage, duplicate content is rejected, and upload progress is shown.
-- Store server-generated original filenames, detected MIME type, size, pixel dimensions, upload date, and SHA-256 checksum. Gallery thumbnails display those originals; no image alteration or AI processing occurs.
+- Select or drag and drop multiple photos at once (up to 30 total per project). Each image uploads independently with its own progress, success/failure state, and retry action, so one failed image does not discard successful uploads. JPEG, PNG, and WebP are accepted; the default per-image limit is 25 MB (`MAX_UPLOAD_BYTES`).
+- Store server-generated original filenames, detected MIME type, size, pixel dimensions, upload date, stored status, and SHA-256 checksum. Duplicate content is rejected per project. Gallery thumbnails display those originals; no image alteration or AI processing occurs.
+- Media persistence uses a `StorageAdapter` interface; the included local filesystem adapter keeps originals immutable and refuses key overwrites. An object-storage implementation can replace it without changing route-level media handling.
 - Delete a photo only before a processing job exists. The original is permanently removed when the user confirms deletion.
 - Dashboard metrics come from SQLite. Processing jobs and approvals have schema and metric support, but their workflows are not implemented; the interface says so.
 - Dashboard, Projects, Media Library, and Settings are active sections. AI Photo Studio, Creative Studio, Video Studio, and Approval Center show clearly marked coming-soon states. Video uploads are not enabled.
@@ -39,10 +40,12 @@ SQLite migrations run automatically in version order at startup. Schema definiti
 - Use a Node.js/VPS offering that supports the installed Node.js version, a long-running Express process, and persistent writable directories.
 - Build with `npm ci && npm run build`, then start with `npm start`. Set `NODE_ENV=production` and use the platform-provided `PORT`.
 - Terminate HTTPS at the hosting proxy. Production cookies are marked `Secure`; do not serve the application over plain HTTP.
-- Set `HOST=0.0.0.0` if required by the Node.js host. Configure `TRUST_PROXY_HOPS` only to match the actual trusted proxy chain; leave it at `0` for direct local access.
+- Set absolute, persistent `DATABASE_PATH` and `STORAGE_PATH` values; production startup rejects missing or relative paths. Set `HOST=0.0.0.0` if required by the Node.js host. `HOST` is configurable. Configure `TRUST_PROXY_HOPS` only to match the actual trusted proxy chain; leave it at `0` for direct local access.
 - Set `SETUP_TOKEN` securely before the first start. Complete administrator setup and then remove/rotate the token from the runtime environment; setup remains locked once an account exists.
-- Set absolute, persistent paths for `DATABASE_PATH` and `STORAGE_PATH`, and ensure the Node process can write to both. Keep database and originals private and outside any public static directory.
-- Confirm the host’s request-body and execution-time limits can accept multiple images (up to 25 MB each by default). Adjust `MAX_UPLOAD_BYTES` to a lower plan limit if necessary.
+- Ensure the Node process can write to both configured paths. Keep database and originals private and outside any public static directory.
+- Confirm the host’s request-body and execution-time limits can accept image uploads (up to 25 MB each by default). Uploads are issued one at a time by the browser to provide individual progress and recoverable failures. Adjust `MAX_UPLOAD_BYTES` to a lower plan limit if necessary.
+- Route the public domain through the trusted HTTPS reverse proxy to the Node process and preserve the public `Host` header for origin validation. Do not expose the Node port directly to the internet unless the host requires it; align `TRUST_PROXY_HOPS` with the actual proxy chain.
+- `GET /api/health` checks the database and configured storage adapter. Configure the hosting monitor to use this endpoint.
 - This is a single-instance SQLite deployment. Do not mount the same SQLite file across multiple app instances or network filesystems. If the chosen Hostinger plan cannot guarantee a durable local volume, deployment is blocked until a durable database and media store are selected.
 
 ## Environment
@@ -61,6 +64,7 @@ SQLite migrations run automatically in version order at startup. Schema definiti
 
 - Original photos are never resized, recompressed, or overwritten. A future enhancer must write a separate derived asset.
 - Signature checks, dimension parsing, size limits, generated storage names, duplicate checks, and server-side authorization protect the upload path. These do not replace malware scanning; add scanning before accepting untrusted public uploads.
+- The API is same-origin and does not emit cross-origin access headers. Mutating API requests reject cross-site fetches and mismatched origins; do not enable wildcard CORS for authenticated endpoints.
 - A confirmed pre-processing deletion removes the original file and its metadata. Files tied to a processing job cannot be deleted through the API.
 - Rate limiting uses an in-process store and resets on restart. A multi-instance deployment needs a shared rate-limit store and is outside this phase.
 - Back up the SQLite database using a SQLite-aware online backup method and back up `STORAGE_PATH` together. Restore both consistently to preserve media references.
@@ -76,4 +80,4 @@ SQLite migrations run automatically in version order at startup. Schema definiti
 | 4 | Video editing and image-to-video generation | Not started |
 | 5 | Human review, approval, and export | Not started |
 
-Outstanding before production: confirm the selected Hostinger plan supports a persistent single-instance Node.js process and writable durable storage; configure HTTPS, trusted proxy hops, backups, and malware scanning. Phase 2+ integrations are intentionally not represented as working features.
+Outstanding before production: confirm the selected Hostinger plan supports a persistent single-instance Node.js process and writable durable storage; configure HTTPS, trusted proxy hops, backups, and malware scanning. Authentication rate limits remain per-process, and a multi-instance deployment needs shared session-adjacent operational infrastructure. Phase 2+ integrations are intentionally not represented as working features.

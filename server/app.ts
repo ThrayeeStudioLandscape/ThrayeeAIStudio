@@ -12,10 +12,11 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import { createReadStream, mkdirSync } from "node:fs";
-import { readFile, rename, unlink } from "node:fs/promises";
+import { readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { AuthUser, DashboardMetrics, MediaItem, Project, ProjectCategory, ProjectStatus } from "./types.js";
+import { createLocalStorageAdapter, type StorageAdapter } from "./storage.js";
 
 const sessionCookieName = "thrayee_session";
 const sessionLifetimeMs = 7 * 24 * 60 * 60 * 1000;
@@ -84,12 +85,13 @@ class ApiError extends Error {
   }
 }
 
-interface AppOptions {
+export interface AppOptions {
   database: Database.Database;
   storagePath: string;
   maxUploadBytes: number;
   setupToken?: string;
   secureCookies?: boolean;
+  storage?: StorageAdapter;
 }
 
 interface SessionRow {
@@ -238,11 +240,13 @@ export function createApp({
   maxUploadBytes,
   setupToken,
   secureCookies = process.env.NODE_ENV === "production",
+  storage: configuredStorage,
 }: AppOptions) {
   const app = express();
   const storageDirectory = path.resolve(storagePath);
   const stagingDirectory = path.join(storageDirectory, ".staging");
   mkdirSync(stagingDirectory, { recursive: true });
+  const storage = configuredStorage ?? createLocalStorageAdapter(storageDirectory);
 
   app.disable("x-powered-by");
   app.use(express.json({ limit: "32kb" }));
@@ -260,8 +264,12 @@ export function createApp({
       return;
     }
     const origin = request.get("origin");
-    const host = request.get("x-forwarded-host")?.split(",")[0].trim() ?? request.get("host");
-    if (origin && host) {
+    const host = request.get("host");
+    if (origin) {
+      if (!host) {
+        response.status(403).json({ error: "Request host is required for origin validation." });
+        return;
+      }
       try {
         if (new URL(origin).host !== host) {
           response.status(403).json({ error: "Request origin does not match this application." });
@@ -282,6 +290,7 @@ export function createApp({
       "X-Frame-Options": "DENY",
       "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     });
+    if (secureCookies) response.set("Strict-Transport-Security", "max-age=31536000");
     next();
   });
 
@@ -339,7 +348,15 @@ export function createApp({
     legacyHeaders: false,
   });
 
-  app.get("/api/health", (_request, response) => response.json({ status: "ok" }));
+  app.get("/api/health", async (_request, response, next) => {
+    try {
+      database.prepare("SELECT 1").get();
+      await storage.check();
+      response.json({ status: "ok" });
+    } catch (error) {
+      next(error);
+    }
+  });
 
   app.get("/api/auth/setup/status", (_request, response) => {
     const userCount = database.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };
@@ -615,7 +632,7 @@ export function createApp({
         return;
       }
 
-      const movedFiles: string[] = [];
+      const storedKeys: string[] = [];
       try {
         const count = database.prepare("SELECT COUNT(*) AS count FROM media WHERE project_id = ?")
           .get(projectId) as { count: number };
@@ -657,14 +674,14 @@ export function createApp({
             width: dimensions.width,
             height: dimensions.height,
             createdAt: new Date().toISOString(),
+            uploadStatus: "stored",
             storageKey: `${randomUUID()}.${extension}`,
           });
         }
 
         for (let index = 0; index < files.length; index += 1) {
-          const destination = path.join(storageDirectory, records[index].storageKey);
-          await rename(files[index].path, destination);
-          movedFiles.push(destination);
+          await storage.putFile(files[index].path, records[index].storageKey);
+          storedKeys.push(records[index].storageKey);
         }
 
         database.transaction(() => {
@@ -699,12 +716,13 @@ export function createApp({
           width: item.width,
           height: item.height,
           createdAt: item.createdAt,
+          uploadStatus: item.uploadStatus,
         })));
       } catch (error) {
         try {
           await Promise.all([
             ...files.map((file) => removeIfPresent(file.path)),
-            ...movedFiles.map((filePath) => removeIfPresent(filePath)),
+            ...storedKeys.map((key) => storage.delete(key)),
           ]);
         } catch (cleanupError) {
           next(cleanupError);
@@ -732,7 +750,11 @@ export function createApp({
         EXISTS(SELECT 1 FROM processing_jobs j WHERE j.media_id = m.id) AS isProcessing
       FROM media m WHERE m.project_id = ? ORDER BY m.created_at DESC
     `).all(projectId) as MediaItem[];
-    response.json(rows.map((item) => ({ ...item, isProcessing: Boolean(item.isProcessing) })));
+    response.json(rows.map((item) => ({
+      ...item,
+      uploadStatus: "stored" as const,
+      isProcessing: Boolean(item.isProcessing),
+    })));
   });
 
   app.get("/api/media", requireAuth, (_request, response) => {
@@ -744,7 +766,7 @@ export function createApp({
       FROM media m JOIN projects p ON p.id = m.project_id
       WHERE p.owner_id = ? ORDER BY m.created_at DESC
     `).all(user.id) as MediaItem[];
-    response.json(rows);
+    response.json(rows.map((item) => ({ ...item, uploadStatus: "stored" as const })));
   });
 
   app.delete("/api/media/:mediaId", requireAuth, async (request, response) => {
@@ -759,9 +781,8 @@ export function createApp({
     const job = database.prepare("SELECT 1 FROM processing_jobs WHERE media_id = ? LIMIT 1").get(row.id);
     if (job) throw new ApiError(409, "This photo is attached to a processing job and can no longer be deleted.");
 
-    const sourcePath = path.join(storageDirectory, row.storageKey);
-    const stagedPath = path.join(stagingDirectory, `${randomUUID()}.deleted`);
-    await rename(sourcePath, stagedPath);
+    const stagedKey = `${randomUUID()}.deleted`;
+    await storage.move(row.storageKey, stagedKey);
     try {
       database.transaction(() => {
         if (database.prepare("SELECT 1 FROM processing_jobs WHERE media_id = ? LIMIT 1").get(row.id)) {
@@ -777,14 +798,14 @@ export function createApp({
         logActivity(database, user.id, "media.deleted", "media", row.id, { projectId: row.projectId });
       })();
     } catch (error) {
-      await rename(stagedPath, sourcePath);
+      await storage.move(stagedKey, row.storageKey);
       if (error instanceof ApiError) {
         response.status(error.status).json({ error: error.message });
         return;
       }
       throw error;
     }
-    await removeIfPresent(stagedPath);
+    await storage.delete(stagedKey);
     response.json({ ok: true });
   });
 
@@ -806,7 +827,7 @@ export function createApp({
       "X-Content-Type-Options": "nosniff",
       "Cache-Control": "private, no-store",
     });
-    const stream = createReadStream(path.join(storageDirectory, row.storageKey));
+    const stream = storage.openReadStream(row.storageKey);
     stream.on("error", next);
     stream.pipe(response);
   });

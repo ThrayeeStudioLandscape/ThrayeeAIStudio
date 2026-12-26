@@ -9,7 +9,7 @@ export default defineConfig({
         target: "http://127.0.0.1:3001",
         configure: (proxy) => {
           proxy.on("proxyReq", (proxyRequest, request) => {
-            if (request.headers.host) proxyRequest.setHeader("x-forwarded-host", request.headers.host);
+            if (request.headers.host) proxyRequest.setHeader("host", request.headers.host);
           });
         },
       },

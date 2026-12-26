@@ -68,8 +68,11 @@ export const api = {
     request<{ ok: boolean; archived: boolean }>(`/api/projects/${id}/archive`, jsonPost({ archived })),
   listMedia: (projectId: string) => request<MediaItem[]>(`/api/projects/${projectId}/media`),
   listAllMedia: () => request<MediaItem[]>("/api/media"),
-  uploadMedia: (projectId: string, files: File[], onProgress: (progress: number) => void) =>
-    uploadFiles<MediaItem[]>(`/api/projects/${projectId}/media`, files, onProgress),
+  uploadMedia: async (projectId: string, file: File, onProgress: (progress: number) => void) => {
+    const uploaded = await uploadFiles<MediaItem[]>(`/api/projects/${projectId}/media`, [file], onProgress);
+    if (!uploaded[0]) throw new Error("The server did not confirm the uploaded image.");
+    return uploaded[0];
+  },
   deleteMedia: (mediaId: string) => request<{ ok: boolean }>(`/api/media/${mediaId}`, { method: "DELETE" }),
 };
 

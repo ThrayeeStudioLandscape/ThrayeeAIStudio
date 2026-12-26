@@ -34,6 +34,7 @@ export interface MediaItem {
   width: number | null;
   height: number | null;
   createdAt: string;
+  uploadStatus: "stored";
   projectName?: string;
   isProcessing?: boolean;
 }
