@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { inflateRawSync } from "node:zlib";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,6 +8,7 @@ import { after, test } from "node:test";
 import request from "supertest";
 import { createApp } from "../server/app";
 import { createDatabase } from "../server/db";
+import { createAssetReview } from "../server/review-store";
 import type {
   VideoProcessingProvider,
   VideoWorkerLog,
@@ -88,11 +90,14 @@ test("binds reviews to exact creative versions and exports only current approved
     category: "courtyard-landscaping",
   }).expect(201);
   const projectId = project.body.id as string;
+  const projectOwnerId = (database.prepare("SELECT owner_id FROM projects WHERE id = ?")
+    .get(projectId) as { owner_id: string }).owner_id;
   const uploaded = await client.post(`/api/projects/${projectId}/media`)
     .attach("files", png, { filename: "courtyard.png", contentType: "image/png" })
     .attach("files", secondPng, { filename: "courtyard-detail.png", contentType: "image/png" })
     .expect(201);
   const mediaId = uploaded.body[0].id as string;
+  const secondMediaId = uploaded.body[1].id as string;
   const originalHash = database.prepare("SELECT sha256 FROM media WHERE id = ?")
     .get(mediaId) as { sha256: string };
   const uploadedClips = await client.post(`/api/video/projects/${projectId}/clips`)
@@ -223,8 +228,40 @@ test("binds reviews to exact creative versions and exports only current approved
   assert.ok(originalReview);
   await client.patch(`/api/workflow/reviews/${originalReview.id}`)
     .send({ status: "approved" }).expect(200);
+  const secondOriginalReview = allReviews.find(
+    (item: { assetType: string; versionId: string }) =>
+      item.assetType === "photo-original" && item.versionId === secondMediaId,
+  );
+  assert.ok(secondOriginalReview);
+  await client.patch(`/api/workflow/reviews/${secondOriginalReview.id}`)
+    .send({ status: "approved" }).expect(200);
   await client.patch(`/api/workflow/reviews/${videoReview.id}`)
     .send({ status: "approved" }).expect(200);
+  for (const [assetId, filename] of [
+    [mediaId, "courtyard-cleaned.png"],
+    [secondMediaId, "courtyard-detail-cleaned.png"],
+  ]) {
+    const versionId = randomUUID();
+    const storageKey = `${versionId}.png`;
+    writeFileSync(path.join(storagePath, storageKey), png);
+    createAssetReview(database, {
+      projectId,
+      ownerId: projectOwnerId,
+      assetType: "photo-processed",
+      assetId,
+      versionId,
+      familyId: `photo-processed:${assetId}`,
+      storageKey,
+      filename,
+      mimeType: "image/png",
+      sizeBytes: png.length,
+    });
+    const processedReview = (await client.get("/api/workflow/approvals")).body.items.find(
+      (item: { versionId: string }) => item.versionId === versionId,
+    );
+    await client.patch(`/api/workflow/reviews/${processedReview.id}`)
+      .send({ status: "approved" }).expect(200);
+  }
 
   const selectedFiles = readZip(await getZip(client, `/api/workflow/projects/${projectId}/package`, [thirdExport.reviewId]));
   assert.equal(selectedFiles.has("approved/creatives/courtyard-launch.png"), true);
@@ -238,13 +275,22 @@ test("binds reviews to exact creative versions and exports only current approved
   assert.equal(completePackage.has("approved/creatives/courtyard-launch.png"), true);
   assert.equal(completePackage.has("approved/original-photos/courtyard.png"), true);
   assert.equal(completePackage.has(`approved/videos/thrayee-render-${videoJob.body.id}.mp4`), true);
+  const beforeAfterFiles = [...completePackage.keys()].filter((name) => name.startsWith("approved/before-after/"));
+  assert.equal(beforeAfterFiles.length, 4);
+  assert.equal(new Set(beforeAfterFiles).size, 4);
   const completeMetadata = JSON.parse(completePackage.get("export-metadata.json")?.toString("utf8") ?? "{}") as {
     files: Array<{ assetType: string }>;
   };
-  assert.deepEqual(new Set(completeMetadata.files.map((file) => file.assetType)), new Set(["creative", "photo-original", "video"]));
+  assert.deepEqual(
+    new Set(completeMetadata.files.map((file) => file.assetType)),
+    new Set(["creative", "photo-original", "photo-processed", "before-after-source", "video"]),
+  );
 
   const activity = await client.get(`/api/workflow/projects/${projectId}/activity`).expect(200);
   assert.ok(activity.body.some((entry: { eventType: string }) => entry.eventType === "marketing-package.exported"));
+  assert.ok(activity.body.some((entry: { eventType: string; targetId: string }) =>
+    entry.eventType === "asset.exported" && entry.targetId === firstExport.reviewId,
+  ));
   const storedOriginal = await client.get(`/api/media/${mediaId}/original`).expect(200);
   assert.deepEqual(storedOriginal.body, png);
   assert.equal(

@@ -200,6 +200,13 @@ test("records an honest unavailable state and requires a completed reviewed anal
   assert.equal(retry.status, 200);
   assert.equal(retry.body.status, "failed");
   assert.equal(retry.body.attemptCount, 2);
+  const photoActivity = await client.get(`/api/workflow/projects/${projectId}/activity`);
+  assert.ok(photoActivity.body.some((entry: { eventType: string; targetId: string }) =>
+    entry.eventType === "photo-processing.failed" && entry.targetId === analysis.body.id,
+  ));
+  assert.ok(photoActivity.body.some((entry: { eventType: string; targetId: string }) =>
+    entry.eventType === "photo-processing.retry_requested" && entry.targetId === analysis.body.id,
+  ));
 
   const missingParent = await client.post(`/api/projects/${projectId}/photo-jobs`).send({
     mediaId: mediaIds[0],

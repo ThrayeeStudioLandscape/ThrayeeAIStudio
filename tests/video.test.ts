@@ -185,6 +185,13 @@ test("validates project-scoped timelines, submits render jobs, polls results, an
   assert.equal(retried.body.status, "queued");
   const retriedQueue = await client.get("/api/workflow/approvals");
   assert.equal(retriedQueue.body.failures.some((failure: { id: string }) => failure.id === failedJob.body.id), false);
+  const projectActivity = await client.get(`/api/workflow/projects/${projectId}/activity`).expect(200);
+  assert.ok(projectActivity.body.some((entry: { eventType: string; targetId: string }) =>
+    entry.eventType === "video.processing.failed" && entry.targetId === failedJob.body.id,
+  ));
+  assert.ok(projectActivity.body.some((entry: { eventType: string; targetId: string }) =>
+    entry.eventType === "video.processing.retry_requested" && entry.targetId === failedJob.body.id,
+  ));
 
   await client.post(`/api/projects/${projectId}/archive`).send({ archived: true }).expect(200);
   assert.equal((await client.get(`/api/video/projects/${projectId}/assets`)).body.length, 1);

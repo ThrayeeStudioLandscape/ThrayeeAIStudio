@@ -254,7 +254,14 @@ export function createVideoRouter({
       jobId,
       ownerId,
     );
-    if (remote.status === "failed") appendLog(jobId, "error", remote.error ?? "The video worker failed this job.");
+    if (remote.status === "failed") {
+      const message = remote.error ?? "The video worker failed this job.";
+      appendLog(jobId, "error", message);
+      logActivity(database, ownerId, "video.processing.failed", "video-job", jobId, {
+        projectId: String(row.projectId),
+        jobType: String(row.type),
+      });
+    }
     if (remote.status === "completed") {
       appendLog(jobId, "info", "Video output is ready for human review.");
       const current = getJobForOwner(jobId, ownerId);
@@ -332,6 +339,7 @@ export function createVideoRouter({
         UPDATE video_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
       `).run(message, new Date().toISOString(), jobId);
       appendLog(jobId, "error", message);
+      logActivity(database, user.id, "video.processing.failed", "video-job", jobId, { projectId, jobType: type });
     } else {
       try {
         await provider.submit(submission);
@@ -341,6 +349,7 @@ export function createVideoRouter({
           UPDATE video_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
         `).run(message, new Date().toISOString(), jobId);
         appendLog(jobId, "error", message);
+        logActivity(database, user.id, "video.processing.failed", "video-job", jobId, { projectId, jobType: type });
       }
     }
     return mapJob(getJobForOwner(jobId, user.id));
@@ -669,6 +678,10 @@ export function createVideoRouter({
       WHERE id = ? AND owner_id = ?
     `).run(new Date().toISOString(), routeParam(request, "jobId"), user.id);
     appendLog(routeParam(request, "jobId"), "info", "Retry requested by the user.");
+    logActivity(database, user.id, "video.processing.retry_requested", "video-job", routeParam(request, "jobId"), {
+      projectId: String(row.projectId),
+      jobType: String(row.type),
+    });
     response.json(await refreshJob(routeParam(request, "jobId"), user.id));
   });
   router.post("/jobs/:jobId/regenerate", async (request, response) => {

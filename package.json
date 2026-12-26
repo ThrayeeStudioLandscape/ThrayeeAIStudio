@@ -49,5 +49,10 @@
   },
   "allowScripts": {
     "better-sqlite3@12.11.1": true
+  },
+  "overrides": {
+    "readdir-glob": {
+      "minimatch": "11.0.27"
+    }
   }
 }

@@ -571,6 +571,11 @@ export function createApp({
           UPDATE processing_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
         `).run(message, new Date().toISOString(), jobId);
         logProcessingJob(database, jobId, "error", message);
+        logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
+          projectId: String(row.projectId),
+          mediaId: String(row.mediaId),
+          stage: String(row.stage),
+        });
       } else if (result.status === "completed") {
         const stage = String(row.stage);
         const requiredAssets = stage === "analysis" ? ["analysis", "mask"] : ["mask", "processed"];
@@ -672,6 +677,11 @@ export function createApp({
         UPDATE processing_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
       `).run(message, new Date().toISOString(), jobId);
       logProcessingJob(database, jobId, "error", message);
+      logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
+        projectId: String(row.projectId),
+        mediaId: String(row.mediaId),
+        stage: String(row.stage),
+      });
     }
     const updated = photoJobForOwner(jobId, ownerId);
     if (!updated) throw new ApiError(404, "Photo processing job not found.");
@@ -690,6 +700,11 @@ export function createApp({
         WHERE id = ?
       `).run(message, now, jobId);
       logProcessingJob(database, jobId, "error", message);
+      logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
+        projectId: String(row.projectId),
+        mediaId: String(row.mediaId),
+        stage: String(row.stage),
+      });
       return;
     }
     try {
@@ -723,6 +738,11 @@ export function createApp({
         WHERE id = ?
       `).run(message, new Date().toISOString(), jobId);
       logProcessingJob(database, jobId, "error", message);
+      logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
+        projectId: String(row.projectId),
+        mediaId: String(row.mediaId),
+        stage: String(row.stage),
+      });
     }
   };
 
@@ -849,6 +869,10 @@ export function createApp({
     const row = photoJobForOwner(jobId, user.id);
     if (!row) throw new ApiError(404, "Photo processing job not found.");
     if (row.status !== "failed") throw new ApiError(409, "Only failed photo jobs can be retried.");
+    logActivity(database, user.id, "photo-processing.retry_requested", "processing-job", jobId, {
+      projectId: String(row.projectId),
+      stage: String(row.stage),
+    });
     if (photoProcessor && row.providerJobId) {
       try {
         await photoProcessor.retry(String(row.providerJobId));
@@ -858,16 +882,16 @@ export function createApp({
           WHERE id = ?
         `).run(new Date().toISOString(), jobId);
         logProcessingJob(database, jobId, "info", "Retry requested by the user.");
-        logActivity(database, user.id, "photo-processing.retry_requested", "processing-job", jobId, {
-          projectId: String(row.projectId),
-          stage: String(row.stage),
-        });
       } catch (error) {
         const message = error instanceof Error ? error.message : "The GPU service could not retry this job.";
         database.prepare(`
           UPDATE processing_jobs SET error_message = ?, attempt_count = attempt_count + 1, updated_at = ? WHERE id = ?
         `).run(message, new Date().toISOString(), jobId);
         logProcessingJob(database, jobId, "error", message);
+        logActivity(database, user.id, "photo-processing.retry_failed", "processing-job", jobId, {
+          projectId: String(row.projectId),
+          stage: String(row.stage),
+        });
       }
     } else {
       await sendPhotoJobToProcessor(jobId, user.id);

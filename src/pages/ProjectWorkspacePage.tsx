@@ -61,6 +61,8 @@ export default function ProjectWorkspacePage({ project, onProjectChange, onEdit,
 
   useEffect(() => {
     let active = true;
+    setActivity([]);
+    setActivityLoading(true);
     api.getProjectActivity(project.id)
       .then((items) => { if (active) setActivity(items); })
       .catch((reason: unknown) => {

@@ -69,11 +69,11 @@ function ApprovalCenterPage({ onOpenProject, onNavigate, onOpenCreative }: Appro
 
   useEffect(() => {
     let active = true;
-    Promise.all([api.getApprovalCenter(), api.listProjects()])
-      .then(([center, projectList]) => {
+    Promise.all([api.getApprovalCenter(), api.listProjects(), api.listProjects({ archived: true })])
+      .then(([center, activeProjects, archivedProjects]) => {
         if (!active) return;
         setData(center);
-        setProjects(projectList);
+        setProjects([...activeProjects, ...archivedProjects]);
         setLoading(false);
       })
       .catch((reason: unknown) => {
@@ -92,7 +92,9 @@ function ApprovalCenterPage({ onOpenProject, onNavigate, onOpenCreative }: Appro
   const selectedBelongToProject = selectedIds.every((id) =>
     data?.items.some((item) => item.id === id && item.projectId === projectFilter),
   );
-  const downloadableCount = data?.items.filter((item) => item.status === "approved" && item.isCurrent).length ?? 0;
+  const downloadableCount = data?.items.filter((item) =>
+    item.status === "approved" && item.isCurrent && (!projectFilter || item.projectId === projectFilter),
+  ).length ?? 0;
 
   const runReview = async (
     item: AssetReviewItem,
@@ -467,6 +469,7 @@ function ReviewCard({
             <div className="approval-history-row" key={version.id}>
               <span>v{version.versionNumber} {version.isCurrent ? "· current" : ""}</span>
               <span className={`approval-status status-${version.status}`}>{version.status.replace("_", " ")}</span>
+              <a href={version.previewUrl} target="_blank" rel="noreferrer">Preview</a>
               {version.isCurrent && version.status === "approved" && <a href={version.downloadUrl}>Download</a>}
             </div>
           ))}

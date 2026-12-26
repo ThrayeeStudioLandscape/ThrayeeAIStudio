@@ -792,8 +792,9 @@ export function createCreativeRouter({
       })();
     } catch (error) {
       await storage.delete(storageKey).catch(() => undefined);
-      await unlink(temporaryPath).catch(() => undefined);
       throw error;
+    } finally {
+      await unlink(temporaryPath).catch(() => undefined);
     }
     const review = database.prepare(`
       SELECT id, version_number AS versionNumber FROM asset_reviews WHERE version_id = ?

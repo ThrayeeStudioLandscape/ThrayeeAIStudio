@@ -263,6 +263,14 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
       "X-Content-Type-Options": "nosniff",
       "Cache-Control": "private, no-store",
     });
+    response.once("finish", () => {
+      setProjectWorkflowStatus(database, String(review.projectId), "exported");
+      logActivity(database, user.id, "asset.exported", "asset-review", String(review.id), {
+        projectId: String(review.projectId),
+        assetType: String(review.assetType),
+        versionId: String(review.versionId),
+      });
+    });
     const stream = storage.openReadStream(String(review.storageKey));
     stream.on("error", next);
     stream.pipe(response);
@@ -391,25 +399,25 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
           });
         }
       }
-      for (const processed of processedPhotos) {
-        const original = originalPhotos.get(String(processed.assetId));
-        if (!original) continue;
-        const originalName = String(original.filename);
-        const extension = fileExtension(originalName) || "img";
-        const base = slugify(originalName.replace(/\.[^.]+$/, "")) || "landscape-photo";
-        const beforePath = uniqueFilename(`approved/before-after/${base}-before.${extension}`, usedNames);
-        const afterPath = uniqueFilename(`approved/before-after/${base}-after.${fileExtension(String(processed.filename)) || "img"}`, usedNames);
-        archive.append(storage.openReadStream(String(original.storageKey)), { name: beforePath });
-        archive.append(storage.openReadStream(String(processed.storageKey)), { name: afterPath });
-        files.push({
-          assetType: "before-after-source",
-          relatedMediaId: String(processed.assetId),
-          before: beforePath,
-          after: afterPath,
-          originalReviewId: String(original.id),
-          processedReviewId: String(processed.id),
-        });
-      }
+    }
+    for (const processed of processedPhotos) {
+      const original = originalPhotos.get(String(processed.assetId));
+      if (!original) continue;
+      const originalName = String(original.filename);
+      const extension = fileExtension(originalName) || "img";
+      const base = slugify(originalName.replace(/\.[^.]+$/, "")) || "landscape-photo";
+      const beforePath = uniqueFilename(`approved/before-after/${base}-before.${extension}`, usedNames);
+      const afterPath = uniqueFilename(`approved/before-after/${base}-after.${fileExtension(String(processed.filename)) || "img"}`, usedNames);
+      archive.append(storage.openReadStream(String(original.storageKey)), { name: beforePath });
+      archive.append(storage.openReadStream(String(processed.storageKey)), { name: afterPath });
+      files.push({
+        assetType: "before-after-source",
+        relatedMediaId: String(processed.assetId),
+        before: beforePath,
+        after: afterPath,
+        originalReviewId: String(original.id),
+        processedReviewId: String(processed.id),
+      });
     }
     if (!selectedIds && brand?.storageKey && brand.mimeType) {
       const ext = brand.mimeType === "image/png" ? "png" : brand.mimeType === "image/webp" ? "webp" : "jpg";
