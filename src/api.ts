@@ -1,6 +1,16 @@
 import type {
   AuthUser,
+  BrandSettings,
+  CampaignStatus,
+  CreativeFormat,
+  CreativeImage,
+  CreativeImageRef,
+  CreativeLayout,
+  CreativePlatform,
+  CreativeTemplate,
+  CreativeTextKind,
   DashboardMetrics,
+  MarketingCampaign,
   MaskStroke,
   MediaItem,
   PhotoEnhancementSettings,
@@ -93,6 +103,51 @@ export const api = {
   decidePhotoJob: (jobId: string, status: "approved" | "rejected") =>
     request<PhotoProcessingJob>(`/api/photo-jobs/${jobId}/approval`, { ...jsonPost({ status }), method: "PATCH" }),
   getPhotoJobLogs: (jobId: string) => request<ProcessingJobLog[]>(`/api/photo-jobs/${jobId}/logs`),
+  getCreativeStatus: () => request<{ configured: boolean; message: string }>("/api/creative/status"),
+  getBrandSettings: () => request<BrandSettings>("/api/creative/brand"),
+  updateBrandSettings: (values: Partial<Omit<BrandSettings, "logoUrl" | "updatedAt">>) =>
+    request<BrandSettings>("/api/creative/brand", { ...jsonPost(values), method: "PATCH" }),
+  uploadBrandLogo: (file: File, onProgress: (progress: number) => void) =>
+    uploadSingleFile<BrandSettings>("/api/creative/brand/logo", "logo", file, onProgress),
+  listCreativeImages: (projectId: string, includeOriginals = false) => {
+    const query = new URLSearchParams({ projectId });
+    if (includeOriginals) query.set("includeOriginals", "true");
+    return request<CreativeImage[]>(`/api/creative/images?${query}`);
+  },
+  listCreativeTemplates: () => request<CreativeTemplate[]>("/api/creative/templates"),
+  createCreativeTemplate: (values: { name: string; format: CreativeFormat; layout: CreativeLayout }) =>
+    request<CreativeTemplate>("/api/creative/templates", jsonPost(values)),
+  deleteCreativeTemplate: (id: string) =>
+    request<{ ok: boolean }>(`/api/creative/templates/${id}`, { method: "DELETE" }),
+  listCampaigns: () => request<MarketingCampaign[]>("/api/creative/campaigns"),
+  saveCampaign: (
+    values: {
+      projectId: string;
+      templateId: string | null;
+      name: string;
+      platform: CreativePlatform;
+      format: CreativeFormat;
+      headline: string;
+      caption: string;
+      hashtags: string;
+      youtubeHashtags: string;
+      cta: string;
+      projectDescription: string;
+      adCopy: string;
+      seoDescription: string;
+      youtubeTitle: string;
+      youtubeDescription: string;
+      status: CampaignStatus;
+      imageRefs: CreativeImageRef[];
+      layout: CreativeLayout;
+    },
+    id?: string,
+  ) => request<MarketingCampaign>(id ? `/api/creative/campaigns/${id}` : "/api/creative/campaigns", {
+    ...jsonPost(values),
+    method: id ? "PATCH" : "POST",
+  }),
+  generateCreativeText: (values: { projectId: string; kind: CreativeTextKind; instructions: string }) =>
+    request<{ content: string }>("/api/creative/generate", jsonPost(values)),
   uploadMedia: async (projectId: string, file: File, onProgress: (progress: number) => void) => {
     const uploaded = await uploadFiles<MediaItem[]>(`/api/projects/${projectId}/media`, [file], onProgress);
     if (!uploaded[0]) throw new Error("The server did not confirm the uploaded image.");
@@ -121,6 +176,38 @@ function uploadFiles<T>(url: string, files: File[], onProgress: (progress: numbe
     };
     xhr.onerror = () => reject(new Error("Upload connection failed. Check your connection and try again."));
     xhr.onabort = () => reject(new Error("Upload was cancelled."));
+    xhr.onload = () => {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(xhr.responseText) as unknown;
+      } catch {
+        reject(new Error("The server returned an invalid upload response."));
+        return;
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const message = typeof payload === "object" && payload !== null && "error" in payload && typeof payload.error === "string"
+          ? payload.error
+          : "Upload failed.";
+        reject(new ApiRequestError(xhr.status, message));
+        return;
+      }
+      resolve(payload as T);
+    };
+    xhr.send(body);
+  });
+}
+
+function uploadSingleFile<T>(url: string, fieldName: string, file: File, onProgress: (progress: number) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const body = new FormData();
+    body.append(fieldName, file);
+    xhr.open("POST", url);
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
+    };
+    xhr.onerror = () => reject(new Error("Upload connection failed. Check your connection and try again."));
     xhr.onload = () => {
       let payload: unknown;
       try {

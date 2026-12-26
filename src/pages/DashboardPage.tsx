@@ -28,8 +28,8 @@ export default function DashboardPage({ onOpenProject, onCreateProject, onViewPr
     { label: "Total projects", value: metrics.totalProjects, icon: FolderKanban, tone: "sage", caption: "Across your workspace" },
     { label: "Active projects", value: metrics.activeProjects, icon: Leaf, tone: "moss", caption: "Planning or in progress" },
     { label: "Uploaded photos", value: metrics.uploadedPhotos, icon: Image, tone: "sand", caption: "Originals, never altered" },
-    { label: "Processing jobs", value: metrics.processingJobs, icon: Sparkles, tone: "lavender", caption: "AI processing coming soon" },
-    { label: "Pending approvals", value: metrics.pendingApprovals, icon: Clock3, tone: "peach", caption: "Approval workflow coming soon" },
+    { label: "Processing jobs", value: metrics.processingJobs, icon: Sparkles, tone: "lavender", caption: "GPU worker is optional" },
+    { label: "Pending approvals", value: metrics.pendingApprovals, icon: Clock3, tone: "peach", caption: "Review in AI Photo Studio" },
     { label: "Completed projects", value: metrics.completedProjects, icon: CheckCircle2, tone: "mint", caption: "Ready to look back on" },
   ] : [];
 
@@ -79,7 +79,7 @@ export default function DashboardPage({ onOpenProject, onCreateProject, onViewPr
           )}
         </>
       )}
-      <div className="dashboard-privacy"><Sparkles size={14} /><span>Your landscape originals remain unchanged. AI tools will be clearly marked when available.</span></div>
+      <div className="dashboard-privacy"><Sparkles size={14} /><span>Your landscape originals remain unchanged. Unconfigured AI integrations are clearly marked.</span></div>
     </section>
   );
 }

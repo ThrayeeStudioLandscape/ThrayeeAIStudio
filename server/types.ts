@@ -88,6 +88,105 @@ export interface ProcessingJobLog {
   createdAt: string;
 }
 
+export type CreativePlatform = "instagram" | "youtube";
+export type CreativeFormat =
+  | "instagram-portrait"
+  | "instagram-story"
+  | "instagram-square"
+  | "youtube-thumbnail"
+  | "youtube-community"
+  | "carousel"
+  | "before-after";
+export type CampaignStatus = "draft" | "ready" | "exported" | "archived";
+export type CreativeTextKind =
+  | "instagram-caption"
+  | "youtube-title"
+  | "youtube-description"
+  | "instagram-hashtags"
+  | "youtube-hashtags"
+  | "project-description"
+  | "advertising-copy"
+  | "lead-cta"
+  | "seo-description";
+export type CreativeFont = "Manrope" | "DM Sans" | "Georgia" | "Playfair Display";
+
+export interface BrandSettings {
+  brandName: "Thrayee Studio";
+  logoUrl: string | null;
+  primaryColor: string;
+  secondaryColor: string;
+  accentColor: string;
+  backgroundColor: string;
+  fontFamily: CreativeFont;
+  phone: string;
+  email: string;
+  website: string;
+  location: string;
+  standardCta: string;
+  updatedAt: string;
+}
+
+export interface CreativeImageRef {
+  id: string;
+  sourceType: "approved" | "original";
+}
+
+export interface CreativeImage {
+  id: string;
+  sourceType: "approved" | "original";
+  projectId: string;
+  mediaId: string;
+  name: string;
+  imageUrl: string;
+  originalUrl: string;
+  width: number | null;
+  height: number | null;
+  isApproved: boolean;
+  createdAt: string;
+}
+
+export interface CreativeLayout {
+  headlineX: number;
+  headlineY: number;
+  headlineSize: number;
+  alignment: "left" | "center" | "right";
+  overlayOpacity: number;
+}
+
+export interface CreativeTemplate {
+  id: string;
+  name: string;
+  format: CreativeFormat;
+  layout: CreativeLayout;
+  builtIn: boolean;
+  createdAt?: string;
+}
+
+export interface MarketingCampaign {
+  id: string;
+  projectId: string;
+  projectName: string;
+  name: string;
+  platform: CreativePlatform;
+  format: CreativeFormat;
+  headline: string;
+  caption: string;
+  hashtags: string;
+  youtubeHashtags: string;
+  cta: string;
+  projectDescription: string;
+  adCopy: string;
+  seoDescription: string;
+  youtubeTitle: string;
+  youtubeDescription: string;
+  status: CampaignStatus;
+  imageRefs: CreativeImageRef[];
+  templateId: string | null;
+  layout: CreativeLayout;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AuthUser {
   id: string;
   email: string;

@@ -7,6 +7,7 @@ import StudioShell, { type StudioSection } from "./components/StudioShell";
 import ComingSoonPage from "./pages/ComingSoonPage";
 import DashboardPage from "./pages/DashboardPage";
 import AIPhotoStudioPage from "./pages/AIPhotoStudioPage";
+import CreativeStudioPage from "./pages/CreativeStudioPage";
 import MediaLibraryPage from "./pages/MediaLibraryPage";
 import ProjectWorkspacePage from "./pages/ProjectWorkspacePage";
 import ProjectsPage from "./pages/ProjectsPage";
@@ -141,7 +142,8 @@ function App() {
     if (section === "media") return <MediaLibraryPage onOpenProject={(id) => void openProjectById(id)} />;
     if (section === "settings") return <SettingsPage user={user} onUserUpdated={setUser} />;
     if (section === "ai-photo") return <AIPhotoStudioPage />;
-    if (section === "creative" || section === "video" || section === "approvals") {
+    if (section === "creative") return <CreativeStudioPage />;
+    if (section === "video" || section === "approvals") {
       return <ComingSoonPage section={section} onBack={() => setSection("dashboard")} />;
     }
     return <DashboardPage onOpenProject={openProject} onCreateProject={openCreateDialog} onViewProjects={() => setSection("projects")} />;

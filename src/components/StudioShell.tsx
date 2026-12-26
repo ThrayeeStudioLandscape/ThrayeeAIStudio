@@ -31,7 +31,7 @@ const navigation: Array<{ id: StudioSection; label: string; icon: typeof PanelsT
   { id: "dashboard", label: "Dashboard", icon: PanelsTopLeft },
   { id: "projects", label: "Projects", icon: FolderKanban },
   { id: "ai-photo", label: "AI Photo Studio", icon: Sparkles },
-  { id: "creative", label: "Creative Studio", icon: Image, comingSoon: true },
+  { id: "creative", label: "Creative Studio", icon: Image },
   { id: "video", label: "Video Studio", icon: Clapperboard, comingSoon: true },
   { id: "approvals", label: "Approval Center", icon: Check, comingSoon: true },
   { id: "media", label: "Media Library", icon: Image },

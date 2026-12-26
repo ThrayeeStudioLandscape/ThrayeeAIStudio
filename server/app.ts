@@ -35,6 +35,11 @@ import {
   type PhotoProcessingProvider,
   type PhotoProcessorRequest,
 } from "./photo-processing.js";
+import {
+  createCreativeRouter,
+  createTextGenerationProviderFromEnv,
+  type TextGenerationProvider,
+} from "./creative.js";
 
 const sessionCookieName = "thrayee_session";
 const sessionLifetimeMs = 7 * 24 * 60 * 60 * 1000;
@@ -143,6 +148,7 @@ export interface AppOptions {
   secureCookies?: boolean;
   storage?: StorageAdapter;
   photoProcessor?: PhotoProcessingProvider;
+  textProvider?: TextGenerationProvider | null;
 }
 
 interface SessionRow {
@@ -339,6 +345,7 @@ export function createApp({
   secureCookies = process.env.NODE_ENV === "production",
   storage: configuredStorage,
   photoProcessor: configuredPhotoProcessor,
+  textProvider: configuredTextProvider,
 }: AppOptions) {
   const app = express();
   const storageDirectory = path.resolve(storagePath);
@@ -346,6 +353,9 @@ export function createApp({
   mkdirSync(stagingDirectory, { recursive: true });
   const storage = configuredStorage ?? createLocalStorageAdapter(storageDirectory);
   const photoProcessor = configuredPhotoProcessor ?? createPhotoProcessingProviderFromEnv();
+  const textProvider = configuredTextProvider === undefined
+    ? createTextGenerationProviderFromEnv()
+    : configuredTextProvider ?? undefined;
 
   app.disable("x-powered-by");
   app.use(express.json({ limit: "32kb" }));
@@ -1308,6 +1318,15 @@ export function createApp({
     stream.on("error", next);
     stream.pipe(response);
   });
+
+  app.use("/api/creative", createCreativeRouter({
+    database,
+    storage,
+    stagingDirectory,
+    requireAuth,
+    currentUser,
+    textProvider,
+  }));
 
   const errorHandler: ErrorRequestHandler = (error, _request, response, next) => {
     void next;

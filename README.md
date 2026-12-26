@@ -19,7 +19,7 @@ No Hostinger account, plan, reverse-proxy topology, or storage guarantees were p
 - Media persistence uses a `StorageAdapter` interface; the included local filesystem adapter keeps originals immutable and refuses key overwrites. An object-storage implementation can replace it without changing route-level media handling.
 - Delete a photo only before a processing job exists. The original is permanently removed when the user confirms deletion.
 - Dashboard metrics come from SQLite. Photo processing jobs are implemented in Phase 2; the general Approval Center workflow is not.
-- Dashboard, Projects, Media Library, and Settings are active sections. Creative Studio, Video Studio, and Approval Center show clearly marked coming-soon states. Video uploads are not enabled.
+- Dashboard, Projects, Media Library, Settings, AI Photo Studio, and Creative Studio are active sections. Video Studio and Approval Center remain clearly marked coming soon. Video uploads are not enabled.
 
 ## Phase 2 photo-processing workflow
 
@@ -34,6 +34,17 @@ No Hostinger account, plan, reverse-proxy topology, or storage guarantees were p
 - The worker receives the immutable source, stage, enhancement settings, protected-element list/instructions, and (for cleaning) the analysis mask plus user mask edits. Analysis must return an `analysis` image and a PNG `mask`; cleaning must return a `processed` image and the final PNG `mask`. The mask must match source pixel dimensions, analysis must preserve source aspect ratio, and the processed image must match the requested 1×/2× dimensions. The service accepts JPEG, PNG, or WebP analysis/results. See `gpu-service/runpod.ts` for the exact typed contract.
 - Before enabling a worker, select exact models/checkpoints, confirm their current commercial licenses and weight terms, infrastructure requirements, data-retention/privacy terms, and test protected-landscape preservation. The worker must limit inpainting to the user's reviewed mask and must not regenerate the full photo. No model or license is represented as approved by this repository.
 
+## Phase 3 Creative Studio
+
+- Brand settings start with the supplied identity: exact name `Thrayee Studio`, `+91 96769 43498`, `shruthi@thrayeestudio.in`, `https://thrayeestudio.in`, and Hyderabad, India. The brand name is fixed. Users can update visual preferences, CTA, and contact values; the defaults remain the provided official information.
+- Upload the official logo as PNG, JPEG, or WebP (5 MB maximum). The server checks its file signature and dimensions, stores the original immutable bytes in private storage, and only scales it proportionally when composing a new export.
+- Campaign photographs default to completed, approved photo-processing results. Users can explicitly enable original, unapproved project photos; before-and-after creatives require an approved processed image and use its unchanged source as the before image.
+- Built-in templates cover Instagram portrait 4:5, Story/Reels cover 9:16, square 1:1, YouTube thumbnail 16:9, YouTube community 1:1, multi-image carousel, and before-and-after. Users can save reusable layout templates.
+- The canvas editor adds a headline, CTA, brand identity, and contact details, supports headline dragging/resizing and alignment, previews multiple selected images one slide at a time, and exports PNG locally. It never changes the selected source or logo, and never publishes to a social platform.
+- Campaigns are stored with their linked project, platform/format, selected image references, copy fields, layout, template, and draft/ready/exported/archived status. Exporting is a user action; no scheduled publishing or external social account is connected.
+- AI copy is generated through a replaceable server-side `TextGenerationProvider`. The included adapter uses an OpenAI-compatible chat-completions endpoint configured by `TEXT_GENERATION_URL`, `TEXT_GENERATION_API_KEY`, and `TEXT_GENERATION_MODEL`. Credentials stay on the server. Without all three values, the UI clearly reports that AI generation is unavailable while manual writing, campaign saving, and PNG export remain usable.
+- The generator receives project description/location/category and configured brand details, with instructions not to invent missing facts or contact details. Review generated copy before use; model output is not independently verified.
+
 ## Local development
 
 Requirements: Node.js 20.19+ or 22.12+ and npm.
@@ -46,8 +57,9 @@ Requirements: Node.js 20.19+ or 22.12+ and npm.
 6. Run `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build`.
 7. For a production-style local run, set `NODE_ENV=production`, build with `npm run build`, then start with `npm start`. The API serves the built interface on `PORT` (3001 by default).
 8. To run the separate job service locally, configure `GPU_SERVICE_TOKEN` (at least 32 characters), set `GPU_SERVICE_URL` to its URL, and run `npm run start:gpu` in a separate process after building. Set `RUNPOD_API_KEY` and `RUNPOD_ENDPOINT_ID` only when a compatible RunPod endpoint/worker has been deployed. Do not start a GPU job service on a Hostinger plan that cannot run persistent background processes.
+9. To enable AI copy, set `TEXT_GENERATION_URL`, `TEXT_GENERATION_API_KEY`, and `TEXT_GENERATION_MODEL` in the server environment. The URL must be a complete OpenAI-compatible chat-completions endpoint; HTTPS is required except for localhost during development. Do not put these values in Vite/client variables.
 
-SQLite migrations run automatically in version order at startup. Schema definitions are in `migrations/001_initial.sql`, `migrations/002_phase1_foundation.sql`, and `migrations/003_phase2_photo_processing.sql`; applied migration versions are recorded in the web database. The GPU service has its own persistent queue database and storage directory.
+SQLite migrations run automatically in version order at startup. Schema definitions are in `migrations/001_initial.sql`, `migrations/002_phase1_foundation.sql`, `migrations/003_phase2_photo_processing.sql`, and `migrations/004_phase3_creative.sql`; applied migration versions are recorded in the web database. The GPU service has its own persistent queue database and storage directory.
 
 ## Hostinger deployment checklist
 
@@ -63,6 +75,7 @@ SQLite migrations run automatically in version order at startup. Schema definiti
 - This is a single-instance SQLite deployment. Do not mount the same SQLite file across multiple app instances or network filesystems. If the chosen Hostinger plan cannot guarantee a durable local volume, deployment is blocked until a durable database and media store are selected.
 - The GPU job service is separate from the web server. Deploy it only on a host that supports a continuously running Node.js process, durable writable `GPU_DATABASE_PATH` and `GPU_STORAGE_PATH`, and outbound HTTPS to RunPod. RunPod jobs are submitted only after a user action; the exact worker/model endpoint still has to be created and validated. Configure private networking or TLS and firewall access so the service is reachable only by the web backend.
 - Do not deploy the GPU queue service on Hostinger unless the selected plan explicitly supports its persistent process, queue polling, disk persistence, and required execution limits. A serverless RunPod endpoint alone does not provide the durable queue/API implemented here.
+- AI copy uses outbound HTTPS from the backend to the configured text endpoint. Confirm the provider's privacy/data-retention terms before sending project descriptions. Configure credentials only in the private server environment.
 
 ## Environment
 
@@ -85,6 +98,9 @@ SQLite migrations run automatically in version order at startup. Schema definiti
 | `GPU_RETRY_LIMIT` | `3` | Maximum automatic RunPod processing attempts. |
 | `RUNPOD_API_KEY` | unset | Private RunPod API key used only by the GPU service. |
 | `RUNPOD_ENDPOINT_ID` | unset | ID of the RunPod Serverless endpoint implementing the documented worker contract. |
+| `TEXT_GENERATION_URL` | unset | Complete OpenAI-compatible chat-completions URL; server-side only. |
+| `TEXT_GENERATION_API_KEY` | unset | Private bearer credential for the text provider; never sent to the browser. |
+| `TEXT_GENERATION_MODEL` | unset | Model identifier expected by the configured endpoint. |
 
 ## Data and security notes
 
@@ -95,7 +111,8 @@ SQLite migrations run automatically in version order at startup. Schema definiti
 - Rate limiting uses an in-process store and resets on restart. A multi-instance deployment needs a shared rate-limit store and is outside this phase.
 - Back up the SQLite database using a SQLite-aware online backup method and back up `STORAGE_PATH` together. Restore both consistently to preserve media references.
 - The GPU queue database and `GPU_STORAGE_PATH` also require durable backups and private access. Avoid logging or exposing the submitted base64 photo payloads.
-- No AI models, RunPod endpoint, GPU service, external object storage, marketing API, or publishing integration are configured by default. AI output quality, model licensing, residency, and commercial use are not certified.
+- The brand logo and exported campaign assets are private user content. Campaign text/images are not published by this application.
+- No AI models, RunPod endpoint, GPU service, text-generation provider, external object storage, marketing API, or social publishing integration are configured by default. AI output quality, model licensing, residency, and commercial use are not certified.
 
 ## Phase status
 
@@ -103,7 +120,7 @@ SQLite migrations run automatically in version order at startup. Schema definiti
 | --- | --- | --- |
 | 1 | Authentication, projects, dashboard, settings, and photo library | Implemented and locally verified |
 | 2 | AI landscape photo cleaning and enhancement | Integration scaffold implemented; real model processing blocked on a compatible worker, model/license review, and GPU-service deployment |
-| 3 | Marketing creative and caption generation | Not started |
+| 3 | Marketing creative and caption generation | Creative editor, campaigns, brand settings, exports, and provider adapter implemented; AI copy remains disabled until configured |
 | 4 | Video editing and image-to-video generation | Not started |
 | 5 | Human review, approval, and export | Not started |
 
