@@ -6,7 +6,6 @@
   "scripts": {
     "dev": "concurrently --kill-others --raw \"tsx watch server/index.ts\" \"vite --host 127.0.0.1\"",
     "build": "npm run typecheck && tsc --project tsconfig.server.json && tsc --project tsconfig.gpu-service.json && vite build",
-    "postinstall": "node scripts/rebuild-sqlite-native.js",
     "start": "node dist-server/server/index.js",
     "start:gpu": "node dist-gpu/gpu-service/index.js",
     "start:video": "node dist-gpu/video-service/index.js",

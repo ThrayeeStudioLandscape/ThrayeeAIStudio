@@ -69,7 +69,13 @@ export interface SetupStatus {
   setupEnabled: boolean;
 }
 
+export interface RuntimeStatus {
+  databaseMode: "disabled" | "sqlite";
+  persistentData: boolean;
+}
+
 export const api = {
+  getRuntimeStatus: () => request<RuntimeStatus>("/api/runtime-status"),
   getSetupStatus: () => request<SetupStatus>("/api/auth/setup/status"),
   setup: (values: { setupToken: string; email: string; displayName: string; password: string }) =>
     request<{ user: AuthUser }>("/api/auth/setup", jsonPost(values)),

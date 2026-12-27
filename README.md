@@ -8,6 +8,10 @@ This repository already contained a TypeScript/React 18 + Vite frontend, an Expr
 
 No Hostinger account, plan, reverse-proxy topology, or storage guarantees were provided. Confirm that the selected plan preserves the SQLite database and media files across application restarts and deployments. Plans with ephemeral filesystems, multiple app instances, or request limits below the configured upload size are not supported as-is; those require a durable database/file-storage deployment change before production.
 
+## Temporary database-free mode
+
+`DATABASE_MODE=disabled` (the default) skips importing and initializing SQLite, does not create an account or sample data, and serves a status page instead of the workspace. Authentication and every API that reads or writes saved records return `503`; no data is kept in memory. Configure a supported database before enabling saved workspace features. For local SQLite development only, set `DATABASE_MODE=sqlite` and `DATABASE_PATH`.
+
 ## Phase 1 functionality
 
 - One-time administrator setup protected by a private `SETUP_TOKEN`; sign-in, sign-out, account profile, and password change.

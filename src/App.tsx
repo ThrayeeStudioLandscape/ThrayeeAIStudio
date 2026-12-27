@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { LoaderCircle } from "lucide-react";
 import { ApiRequestError, api, type ProjectInput } from "./api";
 import AuthScreen from "./components/AuthScreen";
+import DatabaseFreeScreen from "./components/DatabaseFreeScreen";
 import ProjectDialog from "./components/ProjectDialog";
 import StudioShell, { type StudioSection } from "./components/StudioShell";
 import DashboardPage from "./pages/DashboardPage";
@@ -19,6 +20,7 @@ function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [setupRequired, setSetupRequired] = useState(false);
   const [setupEnabled, setSetupEnabled] = useState(false);
+  const [databaseFree, setDatabaseFree] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(true);
   const [section, setSection] = useState<StudioSection>("dashboard");
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
@@ -32,6 +34,11 @@ function App() {
     let active = true;
     const bootstrap = async () => {
       try {
+        const runtime = await api.getRuntimeStatus();
+        if (!runtime.persistentData) {
+          if (active) setDatabaseFree(true);
+          return;
+        }
         const status = await api.getSetupStatus();
         if (!active) return;
         setSetupRequired(status.setupRequired);
@@ -123,6 +130,7 @@ function App() {
   if (bootstrapping) {
     return <main className="boot-screen"><span className="brand-mark"><LoaderCircle className="spin" size={18} /></span><span>Opening your studio…</span></main>;
   }
+  if (databaseFree) return <DatabaseFreeScreen />;
   if (!user) {
     return (
       <>
