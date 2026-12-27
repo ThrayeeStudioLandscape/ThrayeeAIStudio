@@ -1,10 +1,11 @@
-const mysql = require('mysql2/promise');
+import mysql from "mysql2/promise";
+import process from "node:process";
 
-const pool = mysql.createPool(process.env.DATABASE_URL);
+const databaseUrl = process.env.DATABASE_URL;
+if (!databaseUrl) {
+  throw new Error("DATABASE_URL is required.");
+}
 
-// Test the connection
-pool.query('SELECT 1')
-  .then(() => console.log('Connected to MySQL'))
-  .catch(err => console.error('Connection error:', err));
+const pool = mysql.createPool(databaseUrl);
 
-module.exports = pool;
+export default pool;
